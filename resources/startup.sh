@@ -22,11 +22,22 @@ function runMain() {
   removeSocketIfExists
   renderConfigFile
 
-  local state
-  # Check staging first: post-upgrade creates the recovery directory before removing staging.
-  until state="$(doguctl config local_state -d empty)" && [[ "${state}" == empty &&
-    ! -d "${MYSQL_VOLUME}/.mysql-upgrade" && ! -d "${WORKDIR:-}/var/ces/config/mysql-upgrade" ]]; do
-    echo "Waiting for confirmation that no MySQL upgrade is pending..."
+  local state pending staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
+  while true; do
+    pending=''
+    if ! state=$(doguctl config local_state -d empty); then
+      echo 'Waiting: cannot read local_state'
+    elif [[ "${state}" != empty ]]; then
+      echo "Waiting: local_state=${state}"
+    elif [[ -d "${staging}" ]] && ! pending=$(find "${staging}" ! -type d ! -path "${staging}/export.lock" -print -quit); then
+      echo "Waiting: cannot inspect ${staging}"
+    elif [[ -n "${pending}" ]]; then
+      echo "Waiting: pending upgrade file ${pending}"
+    elif [[ -d "${recovery}" ]]; then
+      echo "Waiting: unfinished restore in ${recovery}"
+    else
+      break
+    fi
     sleep 3
   done
 

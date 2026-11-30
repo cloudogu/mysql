@@ -3,7 +3,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-function run_postupgrade() {
+function run_postupgrade() (
   local FROM_VERSION="${1}"
   local TO_VERSION="${2}"
 
@@ -14,11 +14,16 @@ function run_postupgrade() {
 
   local config_volume="${WORKDIR:-}/var/ces/config"
   if ! mountpoint -q "${config_volume}"; then
-    echo "ERROR: Upgrade dump volume ${config_volume} is not mounted" >&2
+    echo "ERROR: Upgrade status volume ${config_volume} is not mounted" >&2
     return 1
   fi
   if ! mountpoint -q "${MYSQL_VOLUME}"; then
     echo "ERROR: MySQL data volume ${MYSQL_VOLUME} is not mounted" >&2
+    return 1
+  fi
+  exec 9>>"${MYSQL_VOLUME}/.mysql-upgrade.lock"
+  if ! flock -n 9; then
+    echo 'ERROR: Another MySQL upgrade hook is running' >&2
     return 1
   fi
 
@@ -36,13 +41,8 @@ function run_postupgrade() {
   fi
 
   # A retry may use only this export's files, even for the same version pair.
-  local dump_dir="${recovery_dir}/${dump_id}"
-  local staged_dump="${staging_dir}/${dump_id}/alldb.sql"
-  local dump_file="${dump_dir}/alldb.sql"
-  if [[ -d "${staging_dir}" && ! -f "${staged_dump}" ]]; then
-    echo "ERROR: Data volume has no completed export for upgrade ${dump_id}" >&2
-    return 1
-  fi
+  local status_dir="${recovery_dir}/${dump_id}" export_dir="${staging_dir}/${dump_id}"
+  local dump_file="${export_dir}/alldb.sql" imported="${status_dir}/imported"
   if [[ -d "${recovery_dir}" ]]; then
     local other_attempt
     other_attempt="$(find "${recovery_dir}" -mindepth 1 -maxdepth 1 ! -name "${dump_id}" -print -quit)"
@@ -52,33 +52,23 @@ function run_postupgrade() {
     fi
   fi
 
-  if [[ -f "${dump_dir}/imported.sql" ]]; then
-    # The import has finished; only the final status or cleanup may be pending.
-    if [[ -f "${staged_dump}" || -f "${dump_file}" ]]; then
-      echo "ERROR: Found both a completed and a pending restore; refusing to finish upgrade" >&2
+  if [[ ! -f "${imported}" && "${state}" != upgrading && ( -d "${staging_dir}" || -d "${status_dir}/restoring" ) ]]; then
+    echo "ERROR: Pending upgrade dump without upgrade state; refusing to restore" >&2
+    return 1
+  fi
+  if [[ ! -f "${imported}" && "${state}" == upgrading ]]; then
+    if [[ ! -f "${dump_file}" || ! -f "${export_dir}/versions" || "$(<"${export_dir}/versions")" != "${FROM_VERSION} ${TO_VERSION}" ]]; then
+      echo "ERROR: No completed dump for ${FROM_VERSION} to ${TO_VERSION} at ${dump_file}; refusing to initialize MySQL" >&2
       return 1
     fi
-    if [[ -d "${dump_dir}/restoring" ]]; then
-      rmdir "${dump_dir}/restoring"
-    fi
-  elif [[ "${state}" != "upgrading" ]]; then
-    if [[ -d "${staging_dir}" || -f "${dump_file}" || -d "${dump_dir}/restoring" ]]; then
-      echo "ERROR: Pending upgrade dump without upgrade state; refusing to restore" >&2
+    install -d -m 700 "${recovery_dir}" "${status_dir}"
+    if ! mkdir "${status_dir}/restoring"; then
+      echo "ERROR: Previous restore did not stop cleanly; inspect ${status_dir} before retrying" >&2
       return 1
     fi
-  else
-    install -d -m 700 "${recovery_dir}" "${dump_dir}"
-    if ! mkdir "${dump_dir}/restoring"; then
-      echo "ERROR: Previous restore did not stop cleanly; inspect ${dump_dir} before retrying" >&2
-      return 1
-    fi
-    if ! prepareRecoveryDump "${staged_dump}" "${dump_dir}"; then
-      rm -f "${dump_dir}/alldb.partial"
-      # A failed sync can leave a full-sized copy. Free it only if staging still holds the dump.
-      if [[ -f "${staged_dump}" ]]; then
-        rm -f "${dump_file}"
-      fi
-      rmdir "${dump_dir}/restoring"
+    # Persist the crash marker before touching any database files.
+    if ! sync -f "${status_dir}"; then
+      rmdir "${status_dir}/restoring"
       return 1
     fi
 
@@ -87,27 +77,34 @@ function run_postupgrade() {
     if [[ ! -L "${options}" && "${options}" -ef "${staging_dir}/source-read-only.cnf" ]]; then
       rm -- "${options}"
     fi
-    find "${MYSQL_VOLUME}" -mindepth 1 -maxdepth 1 \( ! -name '.*' -o -name '.mysql-upgrade' \) -exec rm -rf -- {} +
+    find "${MYSQL_VOLUME}" -mindepth 1 -maxdepth 1 ! -name '.*' -exec rm -rf -- {} +
     doguctl config --rm first_start_done
 
     if [[ -s "${dump_file}" ]]; then
-      restoreDump "${dump_file}" "${dump_dir}/restoring"
+      restoreDump "${dump_file}" "${status_dir}/restoring"
     fi
     sync -f "${MYSQL_VOLUME}"
-    mv "${dump_file}" "${dump_dir}/imported.sql"
-    sync -f "${dump_dir}"
-    rmdir "${dump_dir}/restoring"
+    touch "${imported}"
   fi
 
+  # The completion marker survives interruption anywhere during cleanup, including status updates.
+  if [[ -f "${imported}" ]]; then
+    sync -f "${status_dir}"
+    rm -rf -- "${staging_dir}"
+    sync -f "${MYSQL_VOLUME}"
+    if [[ -d "${status_dir}/restoring" ]]; then
+      rmdir "${status_dir}/restoring"
+    fi
+  fi
   echo "Set registry flag so startup script can start afterwards..."
   if [[ "${state}" == "upgrading" ]]; then
     doguctl state "upgrade done"
     doguctl config --rm "local_state"
   fi
   # Startup also waits for the recovery directory to disappear.
-  rm -f "${dump_dir}/imported.sql"
-  if [[ -d "${dump_dir}" ]]; then
-    rmdir "${dump_dir}"
+  rm -f "${imported}"
+  if [[ -d "${status_dir}" ]]; then
+    rmdir "${status_dir}"
   fi
   if [[ -d "${recovery_dir}" ]]; then
     rmdir "${recovery_dir}"
@@ -117,19 +114,7 @@ function run_postupgrade() {
   doguctl config --rm upgrade_dump_id
 
   echo "Mysql post-upgrade done"
-}
-
-prepareRecoveryDump() {
-  local staged_dump="$1" dump_dir="$2"
-  if [[ -f "${staged_dump}" ]]; then
-    cp "${staged_dump}" "${dump_dir}/alldb.partial" || return 1
-    mv "${dump_dir}/alldb.partial" "${dump_dir}/alldb.sql" || return 1
-  elif [[ ! -f "${dump_dir}/alldb.sql" ]]; then
-    echo "ERROR: Expected upgrade dump is missing; refusing to initialize MySQL" >&2
-    return 1
-  fi
-  sync -f "${dump_dir}"
-}
+)
 
 restoreDump() {
   local dump_file="${1}"

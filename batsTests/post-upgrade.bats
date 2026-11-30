@@ -53,18 +53,25 @@ teardown() {
 stage_dump() {
   DUMP_SQL="$1" bash -c '
     source "$STARTUP_DIR/pre-upgrade.sh"
-    mysql() { echo "${SOURCE_READ_ONLY:-1}"; }
+    mysql() {
+      case "$*" in
+        *persisted_globals_load*) echo 1 ;;
+        *super_read_only*) echo "${SOURCE_READ_ONLY:-1}" ;;
+        *mysql_native_password*) echo 0 ;;
+        *) return 1 ;;
+      esac
+    }
     fenceSourceWrites() { :; }
     dumpData() {
       [[ ! -e "$WORKDIR/no-space-for-another-dump" ]] || return 28
-      printf "%s" "$DUMP_SQL" > "$3"
+      printf "%s" "$DUMP_SQL" > "$2"
     }
-    run_preupgrade 8.4.11-2 "$1"
-  ' _ "${2:-8.4.13-1}" || return $?
+    run_preupgrade "${2}" "$1"
+  ' _ "${2:-8.4.13-1}" "${3:-8.4.11-2}" || return $?
   local id
   id="$(cat "${WORKDIR}/dump-id")"
   staged="${MYSQL_VOLUME}/.mysql-upgrade/${id}/alldb.sql"
-  dump="${WORKDIR}/var/ces/config/mysql-upgrade/${id}/alldb.sql"
+  status_dir="${WORKDIR}/var/ces/config/mysql-upgrade/${id}"
 }
 
 post_upgrade() {
@@ -88,18 +95,19 @@ post_upgrade() {
 
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_failure
-  assert_equal "$(cat "${dump}")" 'CREATE TABLE test (id INT);'
+  assert_equal "$(cat "${staged}")" 'CREATE TABLE test (id INT);'
+  assert_equal "$(find "${status_dir}" -name '*.sql')" ''
   assert_equal "$(cat "${WORKDIR}/state")" 'upgrading'
   assert_file_not_exist "${WORKDIR}/done"
   assert_file_exist "${MYSQL_VOLUME}/.my.cnf"
 
   rm "${WORKDIR}/fail-import"
-  # Staging is gone after the import started. A failed sync must keep the only dump.
+  # A failed sync before a retry must keep the only dump.
   sync() { return 74; }
   export -f sync
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_failure
-  assert_equal "$(cat "${dump}")" 'CREATE TABLE test (id INT);'
+  assert_equal "$(cat "${staged}")" 'CREATE TABLE test (id INT);'
   unset -f sync
 
   run post_upgrade 8.4.11-2 8.4.13-1
@@ -107,7 +115,7 @@ post_upgrade() {
   assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'CREATE TABLE test (id INT);'
   assert_file_exist "${MYSQL_VOLUME}/.my.cnf"
   assert_equal "$(cat "${MYSQL_VOLUME}/.operator/note")" keep
-  assert_file_not_exist "${dump}"
+  assert_file_not_exist "${staged}"
   assert_file_exist "${WORKDIR}/done"
 
   touch "${MYSQL_VOLUME}/new-data"
@@ -136,6 +144,7 @@ post_upgrade() {
 }
 
 @test "restore removes the 5.7 upgrade-owned option link" {
+  stage_dump 'from 5.7' 8.4.13-1 5.7.37-4
   local guard="${MYSQL_VOLUME}/.mysql-upgrade/source-read-only.cnf"
   printf '[mysqld]\nsuper_read_only=ON\n' > "${guard}"
   ln "${guard}" "${MYSQL_VOLUME}/.my.cnf"
@@ -160,8 +169,8 @@ post_upgrade() {
   unset -f sync
 
   # Model the last synced directory entries reappearing on the config volume.
-  mkdir -p "$(dirname "${dump}")/restoring"
-  touch "$(dirname "${dump}")/imported.sql" "${MYSQL_VOLUME}/new-data"
+  mkdir -p "${status_dir}/restoring"
+  touch "${status_dir}/imported" "${MYSQL_VOLUME}/new-data"
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_success
   assert_file_exist "${MYSQL_VOLUME}/new-data"
@@ -169,30 +178,26 @@ post_upgrade() {
   assert_dir_not_exist "${WORKDIR}/var/ces/config/mysql-upgrade"
 }
 
-@test "a failed copy can be retried without touching the original database" {
-  cp() { printf 'incomplete' > "$2"; return 1; }
-  export -f cp
-  run post_upgrade 8.4.11-2 8.4.13-1
+@test "a dump for a different version pair cannot replace the original data" {
+  run post_upgrade 8.4.11-2 8.4.13-2
   assert_failure
   assert_file_exist "${MYSQL_VOLUME}/original-data"
   assert_file_exist "${staged}"
   assert_file_not_exist "${WORKDIR}/done"
 
-  unset -f cp
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_success
   assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'CREATE TABLE test (id INT);'
 }
 
-@test "a failed recovery sync frees the copy so a one-dump volume can retry" {
+@test "an unsaved restore marker leaves the original database and dump intact for retry" {
   sync() { return 74; }
   export -f sync
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_failure
   assert_equal "$(cat "${staged}")" 'CREATE TABLE test (id INT);'
   assert_file_exist "${MYSQL_VOLUME}/original-data"
-  assert_file_not_exist "${dump}"
-  assert_file_not_exist "${dump%/*}/alldb.partial"
+  assert_dir_not_exist "${status_dir}/restoring"
 
   unset -f sync
   run post_upgrade 8.4.11-2 8.4.13-1
@@ -206,7 +211,7 @@ probe_startup() {
     source "$STARTUP_DIR/startup.sh"
     removeSocketIfExists() { :; }
     renderConfigFile() { :; }
-    doguctl() { echo empty; [[ ! -f "$WORKDIR/read-error" ]]; }
+    doguctl() { echo "${PROBE_STATE:-empty}"; [[ ! -f "$WORKDIR/read-error" ]]; }
     initializeMySql() { touch "$WORKDIR/startup-initialized"; }
     startMysql() { touch "$WORKDIR/started"; }
     sleep() { exit 75; }
@@ -214,13 +219,14 @@ probe_startup() {
   '
 }
 
-@test "normal startup waits across the dump handoff and on an unreadable upgrade state" {
+@test "normal startup explains pending exports, unfinished restores and unreadable state" {
   # Startup sees an empty registry state even though the export is pending.
   run probe_startup
   assert_equal "${status}" 75
+  assert_output --partial 'pending upgrade file'
   assert_file_not_exist "${WORKDIR}/startup-initialized"
 
-  # Run startup again while post-upgrade is importing, after the staging directory was wiped.
+  # Run startup again while post-upgrade is importing.
   export -f probe_startup
   mysql() {
     local status=0
@@ -237,8 +243,21 @@ probe_startup() {
   touch "${WORKDIR}/read-error"
   run probe_startup
   assert_equal "${status}" 75
+  assert_output --partial 'cannot read local_state'
   assert_file_not_exist "${WORKDIR}/startup-initialized"
   rm "${WORKDIR}/read-error"
+  mkdir -p "${status_dir}/restoring"
+  run probe_startup
+  assert_equal "${status}" 75
+  assert_output --partial 'unfinished restore'
+  rmdir "${status_dir}/restoring" "${status_dir}" "${status_dir%/*}"
+
+  # Before the upgrade state is set, an interruption may leave only an empty attempt or lock.
+  mkdir -p "${staged%/*}"
+  touch "${MYSQL_VOLUME}/.mysql-upgrade/export.lock"
+  PROBE_STATE=upgrading run probe_startup
+  assert_equal "${status}" 75
+  assert_output --partial 'local_state=upgrading'
   run probe_startup
   assert_success
   assert_file_exist "${WORKDIR}/started"
@@ -259,12 +278,11 @@ probe_startup() {
 }
 
 @test "interrupted restore retains the dump and does not wipe the data again" {
-  mkdir -p "$(dirname "${dump}")/restoring"
-  printf 'CREATE TABLE test (id INT);\n' > "${dump}"
+  mkdir -p "${status_dir}/restoring"
 
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_failure
-  assert_file_exist "${dump}"
+  assert_file_exist "${staged}"
   assert_file_exist "${MYSQL_VOLUME}/original-data"
   assert_equal "$(cat "${WORKDIR}/state")" 'upgrading'
   assert_file_not_exist "${WORKDIR}/done"
@@ -277,15 +295,15 @@ probe_startup() {
     run post_upgrade 8.4.11-2 8.4.13-1
     assert_failure
     rm "${WORKDIR}/${failure}"
-    previous_dir="$(dirname "${dump}")"
+    previous_dir="${status_dir}"
     if [[ "${failure}" == fail-status ]]; then
-      assert_file_exist "${previous_dir}/imported.sql"
+      assert_file_exist "${previous_dir}/imported"
     else
-      assert_file_exist "${dump}"
+      assert_file_exist "${staged}"
     fi
 
     touch "${MYSQL_VOLUME}/original-data"
-    stage_dump 'INSERT INTO test VALUES (42);'
+    SOURCE_READ_ONLY=0 stage_dump 'INSERT INTO test VALUES (42);'
     run post_upgrade 8.4.11-2 8.4.13-1
     assert_failure
     assert_file_exist "${MYSQL_VOLUME}/original-data"

@@ -34,6 +34,47 @@ teardown() {
   assert_equal "$(mock_get_call_num "${doguctl}")" "0"
 }
 
+@test "incompatible source settings refuse the upgrade without blocking writes or startup" {
+  mysql() {
+    case "$*" in
+      *persisted_globals_load*) echo "${PERSISTED_GLOBALS}" ;;
+      *mysql_native_password*) echo 1 ;;
+      *'SET PERSIST'*) touch "${MYSQL_VOLUME}/fenced" ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f mysql mountpoint
+  export PERSISTED_GLOBALS=0
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_output --partial 'persisted globals'
+
+  export PERSISTED_GLOBALS=1
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 9.0.0-1
+  assert_failure
+  assert_output --partial 'mysql_native_password'
+  assert_dir_not_exist "${MYSQL_VOLUME}/.mysql-upgrade"
+  assert_file_not_exist "${MYSQL_VOLUME}/fenced"
+  assert_equal "$(mock_get_call_num "${doguctl}")" 0
+}
+
+@test "an incompatible account added during preflight cannot enter a completed dump" {
+  mysql() {
+    case "$*" in
+      *persisted_globals_load*) echo 1 ;;
+      *'SET PERSIST'*) touch "${MYSQL_VOLUME}/fenced" ;;
+      *mysql_native_password*) if [[ -f "${MYSQL_VOLUME}/fenced" ]]; then echo 1; else echo 0; fi ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f mysql mountpoint
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 9.0.0-1
+  assert_failure
+  assert_output --partial 'mysql_native_password'
+  assert_file_exist "${MYSQL_VOLUME}/fenced"
+  assert_equal "$(find "${MYSQL_VOLUME}" -name alldb.sql)" ''
+}
+
 @test "failed exports reclaim partials on retry without deleting a completed dump" {
   # shellcheck source=../resources/pre-upgrade.sh
   source "${STARTUP_DIR}/pre-upgrade.sh"
@@ -44,7 +85,7 @@ teardown() {
   echo 'interrupted export' > "${staging}/oldabandoned/alldb.partial"
   fenceSourceWrites() { :; }
   dumpData() {
-      echo 'partial export' > "$3"
+      echo 'partial export' > "$2"
       exit 123
   }
 
