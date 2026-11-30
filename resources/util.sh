@@ -15,16 +15,21 @@ function renderConfigFile() {
   doguctl template "${STARTUP_DIR}/default-config.cnf.tpl" "${DATABASE_CONFIG_DIR}/default-config.cnf"
 }
 
-# cgroup files holding the container memory limit (v2, fallback v1); can be overridden in tests
-CGROUP_V2_MEMORY_LIMIT_FILE="${CGROUP_V2_MEMORY_LIMIT_FILE:-/sys/fs/cgroup/memory.max}"
+# cgroup v2 mount, the process's own cgroup and the cgroup v1 limit file (fallback); can be overridden in tests
+CGROUP_V2_ROOT="${CGROUP_V2_ROOT:-/sys/fs/cgroup}"
+PROC_SELF_CGROUP_FILE="${PROC_SELF_CGROUP_FILE:-/proc/self/cgroup}"
 CGROUP_V1_MEMORY_LIMIT_FILE="${CGROUP_V1_MEMORY_LIMIT_FILE:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"
 
 function calculateInnoDbBufferPoolSize() {
   defaultInnoDbBufferPool512M="512M"
-  memoryLimitInBytes=$(cat "${CGROUP_V2_MEMORY_LIMIT_FILE}" 2>/dev/null || cat "${CGROUP_V1_MEMORY_LIMIT_FILE}" 2>/dev/null || true)
+  # own cgroup v2 path: "/" with a private cgroup namespace (default),
+  # e.g. "/system.slice/docker-<id>.scope" with --cgroupns=host
+  cgroupV2Path=$(sed -n 's/^0:://p' "${PROC_SELF_CGROUP_FILE}" 2>/dev/null || true)
+  memoryLimitInBytes=$(cat "${CGROUP_V2_ROOT}${cgroupV2Path%/}/memory.max" 2>/dev/null || cat "${CGROUP_V1_MEMORY_LIMIT_FILE}" 2>/dev/null || true)
 
-  # no limit: no cgroup file, "max" (cgroup v2) or ~8 EiB (cgroup v1)
-  if ! [[ ${memoryLimitInBytes} =~ ^[0-9]+$ ]] || [[ ${memoryLimitInBytes} -gt 549755813888 ]]; then
+  # no limit: no cgroup file, "max" (cgroup v2) or LONG_MAX rounded down to the page size, ~2^63 (cgroup v1);
+  # 2^62 (4 EiB) lies below that, above any real RAM size, and keeps the loop below free of 64-bit overflow
+  if ! [[ ${memoryLimitInBytes} =~ ^[0-9]+$ ]] || [[ ${memoryLimitInBytes} -ge 4611686018427387904 ]]; then
     echo "${defaultInnoDbBufferPool512M}"
     return
   fi

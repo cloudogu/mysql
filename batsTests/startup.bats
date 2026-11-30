@@ -15,7 +15,10 @@ setup() {
   export MYSQL_VOLUME=/workspace/var/lib/mysql
   # never read the cgroup of the test container; tests write the limit files they need
   CGROUP_TEST_DIR="$(mktemp -d)"
-  export CGROUP_V2_MEMORY_LIMIT_FILE="${CGROUP_TEST_DIR}/memory.max"
+  export CGROUP_V2_ROOT="${CGROUP_TEST_DIR}"
+  export PROC_SELF_CGROUP_FILE="${CGROUP_TEST_DIR}/proc-self-cgroup"
+  echo "0::/" > "${PROC_SELF_CGROUP_FILE}" # private cgroup namespace (default): the own cgroup is the root
+  CGROUP_V2_MEMORY_LIMIT_FILE="${CGROUP_TEST_DIR}/memory.max"
   export CGROUP_V1_MEMORY_LIMIT_FILE="${CGROUP_TEST_DIR}/memory.limit_in_bytes"
   doguctl="$(mock_create)"
   mysql_install_db="$(mock_create)"
@@ -200,4 +203,43 @@ teardown() {
     assert_success
     assert_output "$((expected * mib))"
   done
+}
+
+@test "regression PR #69: limit of 800 MiB is found in the own cgroup with --cgroupns=host" {
+  # With --cgroupns=host the container sees the whole host hierarchy: the root has no memory.max,
+  # the limit sits in the own cgroup that /proc/self/cgroup names.
+  # Before the fix: the root file was missing, the limit counted as unlimited and the pool was 512M.
+  echo "0::/system.slice/docker-abc.scope" > "${PROC_SELF_CGROUP_FILE}"
+  mkdir -p "${CGROUP_TEST_DIR}/system.slice/docker-abc.scope"
+  echo 838860800 > "${CGROUP_TEST_DIR}/system.slice/docker-abc.scope/memory.max" # 800 MiB
+  # shellcheck source=/workspace/resources/startup.sh
+  source "${STARTUP_DIR}/startup.sh"
+
+  run calculateInnoDbBufferPoolSize
+
+  assert_success
+  assert_output "268435456" # 256 MiB: largest power of two <= 400 MiB
+}
+
+@test "regression PR #69: limit of 513 GiB is a real limit" {
+  # Before the fix: every limit above 512 GiB counted as unlimited and the pool dropped to 512M.
+  echo $((513 * 1073741824)) > "${CGROUP_V2_MEMORY_LIMIT_FILE}"
+  # shellcheck source=/workspace/resources/startup.sh
+  source "${STARTUP_DIR}/startup.sh"
+
+  run calculateInnoDbBufferPoolSize
+
+  assert_success
+  assert_output "274877906944" # 256 GiB: largest power of two <= 256.5 GiB
+}
+
+@test "calculateInnoDbBufferPoolSize() should not overflow for a limit just below 4 EiB" {
+  echo $((4611686018427387904 - 1)) > "${CGROUP_V2_MEMORY_LIMIT_FILE}" # 2^62 - 1
+  # shellcheck source=/workspace/resources/startup.sh
+  source "${STARTUP_DIR}/startup.sh"
+
+  run calculateInnoDbBufferPoolSize
+
+  assert_success
+  assert_output "1152921504606846976" # 2^60
 }
