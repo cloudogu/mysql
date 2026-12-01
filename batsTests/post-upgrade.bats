@@ -38,7 +38,8 @@ setup() {
       'state upgrade done') [[ ! -f "${WORKDIR}/fail-status" ]] && touch "${WORKDIR}/done" ;;
       'config --rm local_state') printf 'empty\n' > "${WORKDIR}/state" ;;
       *) return 1 ;;
-    esac
+    esac || return $?
+    if [[ "${KILL_AFTER_FIRST_WRITE:-}" == yes && "$1" == config && "$3" != -d ]]; then kill -KILL "${BASHPID}"; fi
   }
   initializeMySql() {
     # mysqld --initialize ignores dot-prefixed entries in the data directory.
@@ -141,6 +142,44 @@ post_upgrade() {
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_success
   assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'CREATE TABLE test (id INT);'
+}
+
+@test "interruption before the first dump ID keeps the target off the source data" {
+  local staging="${MYSQL_VOLUME}/.mysql-upgrade" boundary
+  for boundary in first-write after-allocation; do
+    rm -rf -- "${staging}"
+    rm -f "${WORKDIR}/dump-id" "${WORKDIR}/started" "${WORKDIR}/startup-initialized"
+    echo empty > "${WORKDIR}/state"
+    touch "${MYSQL_VOLUME}/original-data" "${MYSQL_VOLUME}/auto.cnf"
+
+    if [[ "${boundary}" == first-write ]]; then
+      KILL_AFTER_FIRST_WRITE=yes run stage_dump 'interrupted'
+      assert_dir_not_exist "${staging}"
+    else
+      mktemp() { command mktemp "$@" && kill -KILL "${BASHPID}"; }
+      export -f mktemp
+      run stage_dump 'interrupted'
+      unset -f mktemp
+      assert_dir_exist "$(find "${staging}" -maxdepth 1 -type d -name 'pending.*')"
+    fi
+    assert_equal "${status}" 137
+
+    # Released 8.4.11-2 clears local_state when the source restarts.
+    echo empty > "${WORKDIR}/state"
+    IMAGE_VERSION=8.4.13-1 run probe_startup
+    assert_equal "${status}" 75
+    assert_file_not_exist "${WORKDIR}/startup-initialized"
+    run post_upgrade 8.4.11-2 8.4.13-1
+    assert_failure
+    assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+    run probe_startup
+    assert_success
+    stage_dump 'rows after source restart'
+    run post_upgrade 8.4.11-2 8.4.13-1
+    assert_success
+    assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'rows after source restart'
+  done
 }
 
 @test "another target, a writable source, or an abandoned upgrade requires a fresh export" {
@@ -336,7 +375,7 @@ probe_startup() {
 
   PROBE_STATE=upgrading run probe_startup
   assert_equal "${status}" 75
-  assert_output --partial 'local_state=upgrading'
+  assert_output --partial 'upgrade state=upgrading'
 }
 
 @test "only recognized unfinished export artifacts allow normal startup and cannot trigger restore" {

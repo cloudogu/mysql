@@ -48,6 +48,7 @@ function run_preupgrade() (
   fi
   state="$(doguctl config local_state -d empty)"
   selection="$(doguctl config upgrade_dump_id -d none)"
+  if [[ "${state}" == empty && "${selection}" == exporting:* ]]; then state="${selection}"; fi
   dump_id="${selection#pending.}"
   if [[ "${state}" != empty && "${state}" != upgrading && "${state}" != "exporting:${FROM_VERSION}" ]]; then
     echo "ERROR: Unknown MySQL upgrade state ${state}" >&2
@@ -80,7 +81,11 @@ function run_preupgrade() (
     fi
   fi
 
-  # A replacement can fail even allocating its directory. Release the old cutover before staging work.
+  # Released sources clear local_state on restart. Reserve the source version before staging exists.
+  # A committed cutover already has a complete dump: keep its ID until cutover has been revoked.
+  if [[ "${state}" != upgrading ]]; then
+    doguctl config upgrade_dump_id "exporting:${FROM_VERSION}"
+  fi
   doguctl config local_state "exporting:${FROM_VERSION}"
   install -d -m 700 "${dump_dir}"
   # With no other export running, reclaim files left by an interrupted attempt.

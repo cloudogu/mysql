@@ -62,27 +62,36 @@ sourceExportState() {
   [[ "$1" == "exporting:${version}" ]]
 }
 
+startupState() {
+  local state selection
+  state=$(doguctl config local_state -d empty) || { echo 'cannot read local_state'; return 1; }
+  if [[ "${state}" == empty ]]; then
+    selection=$(doguctl config upgrade_dump_id -d none) || { echo 'cannot read upgrade_dump_id'; return 1; }
+    case "${selection}" in
+      exporting:*) state="${selection}" ;;
+      pending.*) echo "export ${selection} is reserved but the source version is unknown"; return 1 ;;
+    esac
+  fi
+  printf '%s\n' "${state}"
+}
+
 function runMain() {
   removeSocketIfExists
   renderConfigFile
 
-  local state pending selection staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
+  local state pending staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
   while true; do
     pending=''
-    if ! state=$(doguctl config local_state -d empty); then
-      echo 'Waiting: cannot read local_state'
+    if ! state=$(startupState); then
+      echo "Waiting: ${state}"
     elif [[ "${state}" != empty ]] && ! sourceExportState "${state}"; then
-      echo "Waiting: local_state=${state}"
+      echo "Waiting: upgrade state=${state}"
     elif ! pending=$(pendingUpgradeFile "${staging}" "${state}"); then
       echo "Waiting: cannot inspect ${staging}"
     elif [[ -n "${pending}" ]]; then
       echo "Waiting: pending upgrade file ${pending}"
     elif [[ -e "${recovery}" || -L "${recovery}" ]]; then
       echo "Waiting: unfinished restore in ${recovery}"
-    elif [[ "${state}" == empty ]] && ! selection=$(doguctl config upgrade_dump_id -d none); then
-      echo 'Waiting: cannot read upgrade_dump_id'
-    elif [[ "${state}" == empty && "${selection}" == pending.* ]]; then
-      echo "Waiting: export ${selection} is reserved but the source version is unknown"
     else
       break
     fi
