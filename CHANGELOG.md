@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- [#66] Keep the upgrade dump on persistent storage until MySQL restores it successfully.
+- [#66] Make the source database read-only before exporting so acknowledged writes are not lost at cutover.
+- [#68] Fix the image build by pinning MySQL 8.4.13.1 from the 8.4 LTS APT repository.
 - [#68] Detect the container memory limit from the cgroup (v2 and v1); the detection always failed before, so `innodb_buffer_pool_size` was fixed to 512 MiB
 
 ### Changed

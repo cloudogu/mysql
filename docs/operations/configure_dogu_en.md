@@ -4,6 +4,16 @@
 
 * MySQL is successfully [installed](Install_Dogu_en.md)
 
+## Writes during upgrades
+
+Before exporting, the Dogu enables `super_read_only` on the source. Clients can still read, but writes can fail with MySQL error 1290, including at commit. Retry rejected transactions on the target after the upgrade. The setting survives a source restart but is not imported into the new database.
+
+The dump stays at `/var/lib/mysql/.mysql-upgrade/<id>/alldb.sql` until the restore succeeds. `<id>` is the value of `upgrade_dump_id`. `/var/ces/config/mysql-upgrade/<id>/` holds restore status, not a second dump.
+
+- **Export failed, restore never started:** Leave the source read-only and retry the upgrade. To abandon it instead, first stop automatic retries and verify the original database is intact and no restore has started. Keep a backup. On 5.7, unlink `/var/lib/mysql/.my.cnf` only if it is the upgrade's hard link to `.mysql-upgrade/source-read-only.cnf`. Archive `.mysql-upgrade/` outside the data directory, then clear `upgrade_dump_id` and `local_state` with `doguctl config --rm`. Restore the source's previous read-only settings before resuming writes. On MySQL 8 restore both the runtime and persisted settings; use `RESET PERSIST super_read_only` only if there was no previous persisted value. Do not edit `mysqld-auto.cnf`.
+- **SQL import reported failure and shut down cleanly:** Fix the reported cause and retry **post-upgrade** with the same versions. It discards the partial target database and imports the same dump from scratch. Do not re-export from the target.
+- **Restore interrupted:** If `restoring/` remains without an `imported` marker, the target may be incomplete. Stop retries, keep clients and the restore server stopped, and snapshot the data, status and dump before investigation. Verify the attempt ID, versions and dump (preferably by restoring it separately). Only if rebuilding the target is safe, remove the empty `restoring/` marker for that attempt and retry post-upgrade. If unclear, escalate without deleting anything. If `imported` exists, retry post-upgrade normally: it finishes cleanup without importing again.
+
 ## Configuration options
 
 The MySQL-Dogu is configured via the registry.

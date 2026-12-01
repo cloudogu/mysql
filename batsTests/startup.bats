@@ -51,6 +51,7 @@ teardown() {
 
   mock_set_status "${mysqld}" 0
   mock_set_status "${doguctl}" 0
+  mock_set_output "${doguctl}" "empty" 2
   mock_set_output "${doguctl}" "NO" 3
   mock_set_status "${runuser}" 0
 
@@ -71,9 +72,7 @@ teardown() {
   assert_equal "$(mock_get_call_args "${doguctl}" "4")" "config first_start_done YES"
   assert_equal "$(mock_get_call_args "${doguctl}" "5")" "config --default WARN logging/root"
   assert_equal "$(mock_get_call_args "${doguctl}" "6")" "state ready"
-  assert_equal "$(mock_get_call_args "${doguctl}" "7")" "config local_state -d empty"
-  assert_equal "$(mock_get_call_args "${doguctl}" "8")" "config --rm local_state"
-  assert_equal "$(mock_get_call_num "${doguctl}")" "8"
+  assert_equal "$(mock_get_call_num "${doguctl}")" "6"
 }
 
 @test "applySecurityConfiguration" {

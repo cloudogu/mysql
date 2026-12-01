@@ -22,8 +22,22 @@ function runMain() {
   removeSocketIfExists
   renderConfigFile
 
-  while [[ "$(doguctl config "local_state" -d "empty")" == "upgrading" ]]; do
-    echo "Upgrade script is running. Waiting..."
+  local state pending staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
+  while true; do
+    pending=''
+    if ! state=$(doguctl config local_state -d empty); then
+      echo 'Waiting: cannot read local_state'
+    elif [[ "${state}" != empty ]]; then
+      echo "Waiting: local_state=${state}"
+    elif [[ -d "${staging}" ]] && ! pending=$(find "${staging}" ! -type d -print -quit); then
+      echo "Waiting: cannot inspect ${staging}"
+    elif [[ -n "${pending}" ]]; then
+      echo "Waiting: pending upgrade file ${pending}"
+    elif [[ -d "${recovery}" ]]; then
+      echo "Waiting: unfinished restore in ${recovery}"
+    else
+      break
+    fi
     sleep 3
   done
 

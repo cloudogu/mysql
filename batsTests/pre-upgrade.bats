@@ -12,17 +12,17 @@ load '/workspace/target/bats_libs/bats-file/load.bash'
 
 setup() {
   export STARTUP_DIR=/workspace/resources
-  export WORKDIR=/workspace
+  MYSQL_VOLUME="$(mktemp -d "${BATS_TMPDIR}/mysql-data.XXXXXXXX")"
+  export MYSQL_VOLUME
+  mountpoint() { [[ "${2}" == "${MYSQL_VOLUME}" ]]; }
   doguctl="$(mock_create)"
   export bundle
-  export PATH="${PATH}:${BATS_TMPDIR}"
-  ln -s "${doguctl}" "${BATS_TMPDIR}/doguctl"
+  export PATH="${MYSQL_VOLUME}:${PATH}"
+  ln -s "${doguctl}" "${MYSQL_VOLUME}/doguctl"
 }
 
 teardown() {
-  unset STARTUP_DIR
-  unset WORKDIR
-  rm "${BATS_TMPDIR}/doguctl"
+  rm -rf -- "${MYSQL_VOLUME:?}"
 }
 
 @test "versions are the same - no script executed" {
@@ -34,20 +34,67 @@ teardown() {
   assert_equal "$(mock_get_call_num "${doguctl}")" "0"
 }
 
-@test "5.7.37-1 - 8.0.32-1 => Dump starts" {
+@test "incompatible source settings refuse the upgrade without blocking writes or startup" {
+  mysql() {
+    case "$*" in
+      *persisted_globals_load*) echo "${PERSISTED_GLOBALS}" ;;
+      *mysql_native_password*) echo 1 ;;
+      *'SET PERSIST'*) touch "${MYSQL_VOLUME}/fenced" ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f mysql mountpoint
+  export PERSISTED_GLOBALS=0
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_output --partial 'persisted globals'
+
+  export PERSISTED_GLOBALS=1
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 9.0.0-1
+  assert_failure
+  assert_output --partial 'mysql_native_password'
+  assert_dir_not_exist "${MYSQL_VOLUME}/.mysql-upgrade"
+  assert_file_not_exist "${MYSQL_VOLUME}/fenced"
+  assert_equal "$(mock_get_call_num "${doguctl}")" 0
+}
+
+@test "an incompatible account added during preflight cannot enter a completed dump" {
+  mysql() {
+    case "$*" in
+      *persisted_globals_load*) echo 1 ;;
+      *'SET PERSIST'*) touch "${MYSQL_VOLUME}/fenced" ;;
+      *mysql_native_password*) if [[ -f "${MYSQL_VOLUME}/fenced" ]]; then echo 1; else echo 0; fi ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f mysql mountpoint
+  run bash "${STARTUP_DIR}/pre-upgrade.sh" 8.4.11-2 9.0.0-1
+  assert_failure
+  assert_output --partial 'mysql_native_password'
+  assert_file_exist "${MYSQL_VOLUME}/fenced"
+  assert_equal "$(find "${MYSQL_VOLUME}" -name alldb.sql)" ''
+}
+
+@test "failed exports reclaim partials on retry without deleting a completed dump" {
   # shellcheck source=../resources/pre-upgrade.sh
   source "${STARTUP_DIR}/pre-upgrade.sh"
 
+  local staging="${MYSQL_VOLUME}/.mysql-upgrade"
+  mkdir -p "${staging}/oldcompleted" "${staging}/oldabandoned"
+  echo 'completed export' > "${staging}/oldcompleted/alldb.sql"
+  echo 'interrupted export' > "${staging}/oldabandoned/alldb.partial"
+  fenceSourceWrites() { :; }
   dumpData() {
+      echo 'partial export' > "$2"
       exit 123
   }
 
-  run run_preupgrade "5.7.37-1" "8.0.32-1"
-
-  assert_equal "$(mock_get_call_num "${doguctl}")" "1"
-  assert_equal "$(mock_get_call_args "${doguctl}" "1")" 'config local_state upgrading'
-  assert_failure
-  assert_equal "${status}" 123
+  for _ in 1 2; do
+    run run_preupgrade "5.7.37-1" "8.0.32-1"
+    assert_equal "${status}" 123
+    assert_equal "$(find "${staging}" -type f -name 'alldb.*')" "${staging}/oldcompleted/alldb.sql"
+    assert_equal "$(cat "${staging}/oldcompleted/alldb.sql")" 'completed export'
+  done
 }
 
 @test "versionXLessOrEqualThanY() should return true for versions less than or equal to another" {

@@ -4,6 +4,16 @@
 
 * MySQL ist erfolgreich [installiert](Install_Dogu_de.md)
 
+## Schreibzugriffe während eines Upgrades
+
+Vor dem Export aktiviert das Dogu `super_read_only` auf der Quelldatenbank. Clients können weiterhin lesen, aber Schreibzugriffe können mit MySQL-Fehler 1290 scheitern, auch beim Commit. Abgewiesene Transaktionen nach dem Upgrade auf dem Ziel wiederholen. Der Schreibschutz bleibt bei einem Neustart der Quelle erhalten, wird aber nicht in die neue Datenbank importiert.
+
+Der Dump bleibt bis zum erfolgreichen Import unter `/var/lib/mysql/.mysql-upgrade/<id>/alldb.sql`. `<id>` ist der Wert von `upgrade_dump_id`. Unter `/var/ces/config/mysql-upgrade/<id>/` liegt nur der Status des Imports, kein zweiter Dump.
+
+- **Export fehlgeschlagen, Import noch nicht gestartet:** Die Quelle schreibgeschützt lassen und das Upgrade wiederholen. Bei einem endgültigen Abbruch zuerst automatische Wiederholungen stoppen und prüfen, dass die Originaldatenbank intakt ist und noch kein Import begonnen hat. Eine Sicherung aufbewahren. Unter 5.7 `/var/lib/mysql/.my.cnf` nur entfernen, wenn es der vom Upgrade angelegte Hardlink auf `.mysql-upgrade/source-read-only.cnf` ist. `.mysql-upgrade/` außerhalb des Datenverzeichnisses archivieren, dann `upgrade_dump_id` und `local_state` mit `doguctl config --rm` entfernen. Vor neuen Schreibzugriffen die ursprünglichen Schreibschutzeinstellungen wiederherstellen. Unter MySQL 8 sowohl den laufenden als auch den gespeicherten Wert berücksichtigen; `RESET PERSIST super_read_only` nur verwenden, wenn vorher kein Wert gespeichert war. `mysqld-auto.cnf` nicht editieren.
+- **SQL-Import mit Fehler beendet, Restore-Server sauber heruntergefahren:** Die gemeldete Ursache beheben und **Post-Upgrade** mit denselben Versionen wiederholen. Es verwirft die teilweise importierte Zieldatenbank und liest denselben Dump von Anfang an ein. Nicht erneut vom Ziel exportieren.
+- **Import unterbrochen:** Bleibt `restoring/` ohne den Marker `imported` zurück, kann die Zieldatenbank unvollständig sein. Wiederholungen stoppen, Clients und Restore-Server angehalten lassen und vor der Untersuchung Daten, Status und Dump sichern. ID, Versionen und Dump prüfen, möglichst durch einen separaten Testimport. Nur wenn das Ziel gefahrlos neu aufgebaut werden kann, den leeren Marker `restoring/` dieses Versuchs entfernen und Post-Upgrade wiederholen. Im Zweifel nichts löschen und Unterstützung holen. Existiert `imported`, genügt ein regulärer Post-Upgrade-Versuch: Er räumt auf, ohne erneut zu importieren.
+
 ## Konfigurationsmöglichkeiten
 
 Das MySQL-Dogu wird über die Registry konfiguriert.
