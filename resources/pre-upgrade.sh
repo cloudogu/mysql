@@ -39,35 +39,56 @@ function run_preupgrade() (
     checkAuthenticationPlugins "${TO_VERSION}"
   fi
 
+  local state dump_id attempt_dir read_only selection
+  local versions="${FROM_VERSION} ${TO_VERSION}" source_id="${data_volume}/auto.cnf"
+  local recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
+  if [[ ! -f "${source_id}" || -L "${source_id}" || -e "${recovery}" || -L "${recovery}" ]]; then
+    echo 'ERROR: Missing original MySQL server identity or unfinished restore; refusing to export' >&2
+    return 1
+  fi
+  state="$(doguctl config local_state -d empty)"
+  selection="$(doguctl config upgrade_dump_id -d none)"
+  dump_id="${selection#pending.}"
+  if [[ "${state}" != empty && "${state}" != upgrading && "${state}" != "exporting:${FROM_VERSION}" ]]; then
+    echo "ERROR: Unknown MySQL upgrade state ${state}" >&2
+    return 1
+  fi
+  if [[ "${state}" == upgrading && ! "${selection}" =~ ^[a-zA-Z0-9]{12}$ ]]; then
+    echo 'ERROR: No selected export for cutover; refusing to change upgrade state' >&2
+    return 1
+  fi
+  attempt_dir="${dump_dir}/${dump_id}"
+  if [[ "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && ( "${state}" == upgrading || -e "${attempt_dir}" || -L "${attempt_dir}" ) ]]; then
+    # Post-upgrade removes auto.cnf before initializing a different server on this volume.
+    if [[ -L "${attempt_dir}" || -L "${attempt_dir}/source" || ! "${attempt_dir}/source" -ef "${source_id}" ]]; then
+      echo 'ERROR: Cannot identify the original MySQL data directory; refusing to change upgrade state' >&2
+      return 1
+    fi
+    if [[ ( "${state}" == upgrading || -f "${attempt_dir}/prepared" ) && -f "${attempt_dir}/alldb.sql" &&
+          -f "${attempt_dir}/versions" && "$(<"${attempt_dir}/versions")" == "${versions}" ]]; then
+      read_only="$(mysql -uroot -NBe 'SELECT @@GLOBAL.super_read_only')"
+      if [[ "${read_only}" == 1 ]]; then
+        if [[ "${state}" != upgrading ]]; then publishExport "${attempt_dir}"; fi
+        echo "Reusing completed MySQL export ${dump_id}"
+        return 0
+      fi
+    fi
+    # Never resume a superseded preparation, even if reservation fails and the source restarts read-only.
+    if [[ -e "${attempt_dir}/prepared" ]]; then
+      rm -- "${attempt_dir}/prepared"
+      sync -f "${attempt_dir}"
+    fi
+  fi
+
   install -d -m 700 "${dump_dir}"
   # With no other export running, reclaim files left by an interrupted attempt.
   local pending
   for pending in "${dump_dir}"/pending.*; do
     if [[ ! -L "${pending}" && -d "${pending}" && "${pending##*/}" =~ ^pending\.[a-zA-Z0-9]{12}$ ]]; then
-      rm -f -- "${pending}/alldb.sql" "${pending}/versions" "${pending}/source-read-only.cnf"
+      rm -f -- "${pending}/alldb.sql" "${pending}/versions" "${pending}/source" "${pending}/prepared" "${pending}/source-read-only.cnf"
       rmdir -- "${pending}"
     fi
   done
-
-  local state selection dump_id attempt_dir read_only
-  local versions="${FROM_VERSION} ${TO_VERSION}"
-  state="$(doguctl config local_state -d empty)"
-  selection="$(doguctl config upgrade_dump_id -d none)"
-  dump_id="${selection#pending.}"
-  attempt_dir="${dump_dir}/${dump_id}"
-  if [[ ( "${state}" == upgrading || "${selection}" == pending.* ) && "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && -f "${attempt_dir}/alldb.sql" &&
-        -f "${attempt_dir}/versions" && "$(<"${attempt_dir}/versions")" == "${versions}" ]]; then
-    read_only="$(mysql -uroot -NBe 'SELECT @@GLOBAL.super_read_only')"
-    if [[ "${read_only}" == 1 ]]; then
-      # The previous hook may have stopped between the rename and its sync.
-      sync -f "${attempt_dir}"
-      if [[ "${selection}" == pending.* ]]; then
-        publishExport "${dump_id}"
-      fi
-      echo "Reusing completed MySQL export ${dump_id}"
-      return 0
-    fi
-  fi
 
   attempt_dir="$(mktemp -d "${dump_dir}/pending.XXXXXXXXXXXX")"
   trap 'rm -rf -- "${attempt_dir}"' EXIT
@@ -76,27 +97,34 @@ function run_preupgrade() (
     echo "ERROR: MySQL export ID ${dump_id} already exists" >&2
     return 1
   fi
-  # Invalidate the previous dump before re-fencing. Post-upgrade accepts only a bare ID.
+  # Revoke the old cutover before replacing its ID, and reserve the new ID before re-fencing.
+  doguctl config local_state "exporting:${FROM_VERSION}"
   doguctl config upgrade_dump_id "pending.${dump_id}"
   install -m 600 /dev/null "${attempt_dir}/alldb.sql"
   fenceSourceWrites "${FROM_VERSION}" "${data_volume}" "${attempt_dir}"
   # Users may have changed since the preflight; verify the frozen source before exporting.
   checkAuthenticationPlugins "${TO_VERSION}"
   dumpData "${FROM_VERSION}" "${attempt_dir}/alldb.sql"
+  ln -T "${source_id}" "${attempt_dir}/source"
+  touch "${attempt_dir}/prepared"
   printf '%s\n' "${versions}" > "${attempt_dir}/versions"
   sync -d "${attempt_dir}/alldb.sql" "${attempt_dir}/versions"
   mv -T -- "${attempt_dir}" "${dump_dir}/${dump_id}"
   trap - EXIT
-  sync -f "${dump_dir}"
 
-  publishExport "${dump_id}"
+  publishExport "${dump_dir}/${dump_id}"
   echo "Mysql pre-upgrade done"
 )
 
 publishExport() {
-  # Older source images wait on the flag alone. Keep the pending ID until that write succeeds.
+  local dir="$1"
+  sync -f "${dir}"
+  doguctl config upgrade_dump_id "${dir##*/}"
   doguctl config local_state upgrading
-  doguctl config upgrade_dump_id "$1"
+  # Cutover is already committed. Marker cleanup must not turn success into a failed pre-hook.
+  if ! rm -f -- "${dir}/prepared" || ! sync -f "${dir}"; then
+    echo "WARNING: Cutover committed; retain ${dir} and continue with post-upgrade" >&2
+  fi
 }
 
 fenceSourceWrites() {

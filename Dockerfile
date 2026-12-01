@@ -43,6 +43,7 @@ RUN set -eux \
     && rm -rf /var/lib/apt/lists/* /tmp/* /root/*
 
 COPY resources /
+COPY dogu.json /mysql-dogu.json
 
 EXPOSE 3306
 

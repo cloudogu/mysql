@@ -14,6 +14,7 @@ setup() {
   export STARTUP_DIR=/workspace/resources
   MYSQL_VOLUME="$(mktemp -d "${BATS_TMPDIR}/mysql-data.XXXXXXXX")"
   export MYSQL_VOLUME
+  touch "${MYSQL_VOLUME}/auto.cnf"
   mountpoint() { [[ "${2}" == "${MYSQL_VOLUME}" ]]; }
   doguctl="$(mock_create)"
   export bundle
@@ -59,6 +60,7 @@ teardown() {
 }
 
 @test "an incompatible account added during preflight cannot enter a completed dump" {
+  mock_set_output "${doguctl}" empty 1
   mysql() {
     case "$*" in
       *persisted_globals_load*) echo 1 ;;
@@ -91,6 +93,7 @@ teardown() {
     case "$*" in
       'config local_state -d empty') cat "${MYSQL_VOLUME}/state" 2>/dev/null || echo empty ;;
       'config upgrade_dump_id -d none') cat "${MYSQL_VOLUME}/dump-id" 2>/dev/null || echo none ;;
+      'config local_state exporting:'*) echo "$3" > "${MYSQL_VOLUME}/state" ;;
       'config local_state upgrading') echo upgrading > "${MYSQL_VOLUME}/state" ;;
       'config upgrade_dump_id '*) echo "$3" > "${MYSQL_VOLUME}/dump-id" ;;
       *) return 1 ;;
@@ -112,7 +115,7 @@ teardown() {
   assert_file_exist "${MYSQL_VOLUME}/fenced"
   assert_equal "$(cat "${MYSQL_VOLUME}/data")" 'original data'
   assert_equal "$(cat "${MYSQL_VOLUME}/first-start")" YES
-  assert_file_not_exist "${MYSQL_VOLUME}/state"
+  assert_equal "$(cat "${MYSQL_VOLUME}/state")" 'exporting:8.4.11-2'
   assert_equal "$(find "${staging}" -name alldb.sql ! -path '*/pending.*/alldb.sql')" ''
 
   run bash -c "$hook"
@@ -141,6 +144,7 @@ teardown() {
   }
 
   for _ in 1 2; do
+    mock_set_output "${doguctl}" empty
     run run_preupgrade "5.7.37-1" "8.0.32-1"
     assert_equal "${status}" 123
     assert_dir_not_exist "${abandoned}"

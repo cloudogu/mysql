@@ -34,13 +34,32 @@ pendingUpgradeFile() {
     fi
   fi
 
-  # Only the hook's uncommitted work may remain while the source starts.
+  # A replacement may leave earlier dumps on disk. Only recognize them on their original server
+  # and during an explicit export, never after cutover or when the upgrade state was cleared.
+  local -a exports=()
+  local dir
+  if [[ "$2" == exporting:* ]]; then
+    for dir in "${staging}"/*; do
+      if [[ "${dir##*/}" =~ ^[a-zA-Z0-9]{12}$ && ! -L "${dir}" && ! -L "${dir}/source" && "${dir}/source" -ef "${MYSQL_VOLUME}/auto.cnf" ]]; then
+        exports+=(-o \( -type d -path "${dir}" \) -o \( -type f \(
+          -path "${dir}/source" -o -path "${dir}/alldb.sql" -o -path "${dir}/versions" -o -path "${dir}/prepared" \) \))
+      fi
+    done
+  fi
   printf -v id_pattern '[a-zA-Z0-9]%.0s' {1..12}
   local work_pattern="${staging}/pending.${id_pattern}"
   LC_ALL=C find "${staging}" -mindepth 1 ! \( \
     \( -type d -path "${work_pattern}" \) -o \
     \( -type f \( -path "${guard}" -o -path "${work_pattern}/alldb.sql" -o \
-    -path "${work_pattern}/versions" -o -path "${work_pattern}/source-read-only.cnf" \) \) \) -print -quit
+    -path "${work_pattern}/versions" -o -path "${work_pattern}/source" -o -path "${work_pattern}/prepared" -o \
+    -path "${work_pattern}/source-read-only.cnf" \) \) "${exports[@]}" \) -print -quit
+}
+
+sourceExportState() {
+  local version
+  [[ "$1" == exporting:* && -f "${MYSQL_VOLUME}/auto.cnf" && ! -L "${MYSQL_VOLUME}/auto.cnf" ]] || return 1
+  version=$(jq -er .Version "${STARTUP_DIR}/mysql-dogu.json") || return 1
+  [[ "$1" == "exporting:${version}" ]]
 }
 
 function runMain() {
@@ -52,9 +71,9 @@ function runMain() {
     pending=''
     if ! state=$(doguctl config local_state -d empty); then
       echo 'Waiting: cannot read local_state'
-    elif [[ "${state}" != empty ]]; then
+    elif [[ "${state}" != empty ]] && ! sourceExportState "${state}"; then
       echo "Waiting: local_state=${state}"
-    elif ! pending=$(pendingUpgradeFile "${staging}"); then
+    elif ! pending=$(pendingUpgradeFile "${staging}" "${state}"); then
       echo "Waiting: cannot inspect ${staging}"
     elif [[ -n "${pending}" ]]; then
       echo "Waiting: pending upgrade file ${pending}"
