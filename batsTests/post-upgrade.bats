@@ -20,12 +20,16 @@ setup() {
   mountpoint() { [[ -d "${2}" ]]; }
   doguctl() {
     case "$*" in
-      'config local_state -d empty') cat "${WORKDIR}/state" ;;
+      'config local_state -d empty')
+        [[ ! -f "${WORKDIR}/read-error" ]] || return 1
+        echo "${PROBE_STATE:-$(cat "${WORKDIR}/state")}" ;;
       'config local_state upgrading')
         [[ ! -f "${WORKDIR}/fail-cutover" ]] || return 41
         echo upgrading > "${WORKDIR}/state" ;;
       'config local_state exporting:'*) echo "$3" > "${WORKDIR}/state" ;;
-      'config upgrade_dump_id -d none') cat "${WORKDIR}/dump-id" 2>/dev/null || echo none ;;
+      'config upgrade_dump_id -d none')
+        [[ ! -f "${WORKDIR}/selection-read-error" ]] || return 1
+        cat "${WORKDIR}/dump-id" 2>/dev/null || echo none ;;
       'config upgrade_dump_id '*)
         if [[ "$3" =~ ^[a-zA-Z0-9]{12}$ && -f "${WORKDIR}/fail-selection" ]]; then return 42; fi
         echo "$3" > "${WORKDIR}/dump-id" ;;
@@ -149,6 +153,25 @@ post_upgrade() {
   assert_equal "$(cat "${staged}")" 'new upgrade'
 }
 
+@test "source can restart if allocating a replacement export fails" {
+  mktemp() { return 28; }
+  export -f mktemp
+  run stage_dump 'replacement' 8.4.13-2
+  unset -f mktemp
+  assert_equal "${status}" 28
+
+  run probe_startup
+  assert_success
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+  stage_dump 'replacement' 8.4.13-2
+  run post_upgrade 8.4.11-2 8.4.13-2
+  assert_success
+  assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'replacement'
+}
+
 @test "a failed replacement cannot restore or reselect the dump taken before writes resumed" {
   local previous="${staged}"
   touch "${WORKDIR}/kill-dump"
@@ -270,7 +293,6 @@ probe_startup() {
     source "$STARTUP_DIR/startup.sh"
     removeSocketIfExists() { :; }
     renderConfigFile() { :; }
-    doguctl() { [[ ! -f "$WORKDIR/read-error" ]] || return 1; echo "${PROBE_STATE:-$(cat "$WORKDIR/state")}"; }
     jq() { printf "%s\n" "${IMAGE_VERSION:-8.4.11-2}"; }
     initializeMySql() { touch "$WORKDIR/startup-initialized"; }
     startMysql() { touch "$WORKDIR/started"; }
@@ -337,6 +359,18 @@ probe_startup() {
   assert_output --partial 'pending upgrade file'
   assert_file_not_exist "${WORKDIR}/startup-initialized"
   rm "${pending}/source-read-only.cnf"
+
+  # Released 8.4.11-2 clears local_state on restart but leaves the pending reservation on disk.
+  echo "${pending##*/}" > "${WORKDIR}/dump-id"
+  IMAGE_VERSION=8.4.13-1 run probe_startup
+  assert_equal "${status}" 75
+  assert_file_not_exist "${WORKDIR}/startup-initialized"
+
+  touch "${WORKDIR}/selection-read-error"
+  run probe_startup
+  assert_equal "${status}" 75
+  assert_file_not_exist "${WORKDIR}/startup-initialized"
+  rm "${WORKDIR}/selection-read-error" "${WORKDIR}/dump-id"
 
   run probe_startup
   assert_success

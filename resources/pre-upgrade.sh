@@ -80,6 +80,8 @@ function run_preupgrade() (
     fi
   fi
 
+  # A replacement can fail even allocating its directory. Release the old cutover before staging work.
+  doguctl config local_state "exporting:${FROM_VERSION}"
   install -d -m 700 "${dump_dir}"
   # With no other export running, reclaim files left by an interrupted attempt.
   local pending
@@ -97,8 +99,6 @@ function run_preupgrade() (
     echo "ERROR: MySQL export ID ${dump_id} already exists" >&2
     return 1
   fi
-  # Revoke the old cutover before replacing its ID, and reserve the new ID before re-fencing.
-  doguctl config local_state "exporting:${FROM_VERSION}"
   doguctl config upgrade_dump_id "pending.${dump_id}"
   install -m 600 /dev/null "${attempt_dir}/alldb.sql"
   fenceSourceWrites "${FROM_VERSION}" "${data_volume}" "${attempt_dir}"

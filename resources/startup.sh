@@ -66,7 +66,7 @@ function runMain() {
   removeSocketIfExists
   renderConfigFile
 
-  local state pending staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
+  local state pending selection staging="${MYSQL_VOLUME}/.mysql-upgrade" recovery="${WORKDIR:-}/var/ces/config/mysql-upgrade"
   while true; do
     pending=''
     if ! state=$(doguctl config local_state -d empty); then
@@ -79,6 +79,10 @@ function runMain() {
       echo "Waiting: pending upgrade file ${pending}"
     elif [[ -e "${recovery}" || -L "${recovery}" ]]; then
       echo "Waiting: unfinished restore in ${recovery}"
+    elif [[ "${state}" == empty ]] && ! selection=$(doguctl config upgrade_dump_id -d none); then
+      echo 'Waiting: cannot read upgrade_dump_id'
+    elif [[ "${state}" == empty && "${selection}" == pending.* ]]; then
+      echo "Waiting: export ${selection} is reserved but the source version is unknown"
     else
       break
     fi
