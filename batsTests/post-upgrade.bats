@@ -254,7 +254,7 @@ probe_startup() {
 
   # Before the upgrade state is set, an interruption may leave only an empty attempt or lock.
   mkdir -p "${staged%/*}"
-  touch "${MYSQL_VOLUME}/.mysql-upgrade/export.lock"
+  touch "${MYSQL_VOLUME}/.mysql-upgrade.lock"
   PROBE_STATE=upgrading run probe_startup
   assert_equal "${status}" 75
   assert_output --partial 'local_state=upgrading'

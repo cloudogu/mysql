@@ -29,7 +29,7 @@ function runMain() {
       echo 'Waiting: cannot read local_state'
     elif [[ "${state}" != empty ]]; then
       echo "Waiting: local_state=${state}"
-    elif [[ -d "${staging}" ]] && ! pending=$(find "${staging}" ! -type d ! -path "${staging}/export.lock" -print -quit); then
+    elif [[ -d "${staging}" ]] && ! pending=$(find "${staging}" ! -type d -print -quit); then
       echo "Waiting: cannot inspect ${staging}"
     elif [[ -n "${pending}" ]]; then
       echo "Waiting: pending upgrade file ${pending}"
