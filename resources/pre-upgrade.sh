@@ -27,7 +27,7 @@ function run_preupgrade() (
   fi
   if [[ "${FROM_VERSION}" == 5.7.* ]]; then
     local options="${data_volume}/.my.cnf"
-    if [[ ( -e "${options}" || -L "${options}" ) && ! "${options}" -ef "${dump_dir}/source-read-only.cnf" ]]; then
+    if [[ -L "${options}" || ( -e "${options}" && ! "${options}" -ef "${dump_dir}/source-read-only.cnf" ) ]]; then
       echo "ERROR: Cannot install the upgrade write guard over ${options}" >&2
       return 1
     fi
@@ -41,8 +41,13 @@ function run_preupgrade() (
 
   install -d -m 700 "${dump_dir}"
   # With no other export running, reclaim files left by an interrupted attempt.
-  find "${dump_dir}" -mindepth 2 -maxdepth 2 -type f -name alldb.partial -delete
-  find "${dump_dir}" -mindepth 1 -maxdepth 1 -type d -empty -delete
+  local pending
+  for pending in "${dump_dir}"/pending.*; do
+    if [[ ! -L "${pending}" && -d "${pending}" && "${pending##*/}" =~ ^pending\.[a-zA-Z0-9]{12}$ ]]; then
+      rm -f -- "${pending}/alldb.sql" "${pending}/versions" "${pending}/source-read-only.cnf"
+      rmdir -- "${pending}"
+    fi
+  done
 
   local state dump_id attempt_dir read_only
   local versions="${FROM_VERSION} ${TO_VERSION}"
@@ -60,34 +65,45 @@ function run_preupgrade() (
     fi
   fi
 
-  attempt_dir="$(mktemp -d "${dump_dir}/XXXXXXXXXXXX")"
-  trap 'rm -f -- "${attempt_dir}/alldb.partial"' EXIT
-  # Publish the expected identity first, but only publish the SQL file after a successful dump.
-  doguctl config upgrade_dump_id "${attempt_dir##*/}"
-  doguctl config local_state upgrading
-  install -m 600 /dev/null "${attempt_dir}/alldb.partial"
-  fenceSourceWrites "${FROM_VERSION}" "${data_volume}"
+  attempt_dir="$(mktemp -d "${dump_dir}/pending.XXXXXXXXXXXX")"
+  dump_id="${attempt_dir##*.}"
+  install -m 600 /dev/null "${attempt_dir}/alldb.sql"
+  fenceSourceWrites "${FROM_VERSION}" "${data_volume}" "${attempt_dir}"
   # Users may have changed since the preflight; verify the frozen source before exporting.
   checkAuthenticationPlugins "${TO_VERSION}"
-  dumpData "${FROM_VERSION}" "${attempt_dir}/alldb.partial"
+  dumpData "${FROM_VERSION}" "${attempt_dir}/alldb.sql"
   printf '%s\n' "${versions}" > "${attempt_dir}/versions"
-  # A replay must never see the completed name with only part of the SQL on disk.
-  sync -d "${attempt_dir}/alldb.partial" "${attempt_dir}/versions"
-  mv "${attempt_dir}/alldb.partial" "${attempt_dir}/alldb.sql"
-  sync -f "${attempt_dir}"
+  sync -d "${attempt_dir}/alldb.sql" "${attempt_dir}/versions"
+  mv -T -- "${attempt_dir}" "${dump_dir}/${dump_id}"
+  sync -f "${dump_dir}"
+
+  doguctl config upgrade_dump_id "${dump_id}"
+  # Older source images wait on this flag alone. Do not set it during export.
+  doguctl config local_state upgrading
 
   echo "Mysql pre-upgrade done"
 )
 
 fenceSourceWrites() {
-  local source_version="$1" data_volume="$2"
+  local source_version="$1" data_volume="$2" attempt_dir="$3"
   echo 'Making the source MySQL server read-only until cutover...'
   if [[ "${source_version}" == 5.7.* ]]; then
     # 5.7 has no SET PERSIST. Its Dogu runs mysqld as mysql with the data volume as its home.
     local guard="${data_volume}/.mysql-upgrade/source-read-only.cnf" options="${data_volume}/.my.cnf"
+    if [[ -L "${guard}" ]]; then
+      return 1
+    fi
+    if [[ ! -e "${guard}" ]]; then
+      local pending_guard="${attempt_dir}/source-read-only.cnf"
+      printf '[mysqld]\nsuper_read_only=ON\n' > "${pending_guard}"
+      chmod 644 "${pending_guard}"
+      sync -d "${pending_guard}"
+      mv -T -- "${pending_guard}" "${guard}"
+    elif [[ ! -f "${guard}" ]] || ! cmp -s "${guard}" <(printf '[mysqld]\nsuper_read_only=ON\n'); then
+      echo "ERROR: Invalid MySQL upgrade write guard at ${guard}" >&2
+      return 1
+    fi
     if [[ ! "${guard}" -ef "${options}" ]]; then
-      printf '[mysqld]\nsuper_read_only=ON\n' > "${guard}"
-      chmod 644 "${guard}"
       # Do not replace an operator's option file. The hard link also survives container replacement.
       ln -T "${guard}" "${options}"
     fi

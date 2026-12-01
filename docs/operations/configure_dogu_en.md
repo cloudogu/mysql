@@ -8,6 +8,8 @@
 
 Before exporting, the Dogu enables `super_read_only` on the source. Clients can still read, but writes can fail with MySQL error 1290, including at commit. Retry rejected transactions on the target after the upgrade. The setting survives a source restart but is not imported into the new database.
 
+The pre-upgrade hook marks the upgrade ready for cutover only after saving the complete dump. If the source container stops during export, it can restart with the original data so you can retry the upgrade. Starting the source does not remove the write protection.
+
 The dump stays at `/var/lib/mysql/.mysql-upgrade/<id>/alldb.sql` until the restore succeeds. `<id>` is the value of `upgrade_dump_id`. `/var/ces/config/mysql-upgrade/<id>/` holds restore status, not a second dump.
 
 - **Export failed, restore never started:** Leave the source read-only and retry the upgrade. To abandon it instead, first stop automatic retries and verify the original database is intact and no restore has started. Keep a backup. On 5.7, unlink `/var/lib/mysql/.my.cnf` only if it is the upgrade's hard link to `.mysql-upgrade/source-read-only.cnf`. Archive `.mysql-upgrade/` outside the data directory, then clear `upgrade_dump_id` and `local_state` with `doguctl config --rm`. Restore the source's previous read-only settings before resuming writes. On MySQL 8 restore both the runtime and persisted settings; use `RESET PERSIST super_read_only` only if there was no previous persisted value. Do not edit `mysqld-auto.cnf`.

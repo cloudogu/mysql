@@ -252,15 +252,63 @@ probe_startup() {
   assert_output --partial 'unfinished restore'
   rmdir "${status_dir}/restoring" "${status_dir}" "${status_dir%/*}"
 
-  # Before the upgrade state is set, an interruption may leave only an empty attempt or lock.
-  mkdir -p "${staged%/*}"
-  touch "${MYSQL_VOLUME}/.mysql-upgrade.lock"
   PROBE_STATE=upgrading run probe_startup
   assert_equal "${status}" 75
   assert_output --partial 'local_state=upgrading'
+}
+
+@test "only recognized unfinished export artifacts allow normal startup and cannot trigger restore" {
+  echo empty > "${WORKDIR}/state"
+  rm "${WORKDIR}/dump-id"
+  local staging="${MYSQL_VOLUME}/.mysql-upgrade"
+  local pending="${staging}/pending.abc123DEF456"
+  mv "${staged%/*}" "${pending}"
+  touch "${MYSQL_VOLUME}/.mysql-upgrade.lock"
+  printf '[mysqld]\nsuper_read_only=ON\n' > "${staging}/source-read-only.cnf"
+  ln "${staging}/source-read-only.cnf" "${MYSQL_VOLUME}/.my.cnf"
+
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+  ln -s "${pending}/alldb.sql" "${pending}/source-read-only.cnf"
+  run probe_startup
+  assert_equal "${status}" 75
+  assert_output --partial 'pending upgrade file'
+  assert_file_not_exist "${WORKDIR}/startup-initialized"
+  rm "${pending}/source-read-only.cnf"
+
   run probe_startup
   assert_success
   assert_file_exist "${WORKDIR}/started"
+}
+
+@test "an export is not eligible for restore before publication is synced" {
+  echo empty > "${WORKDIR}/state"
+  rm "${WORKDIR}/dump-id"
+  local id="${staged%/*}"
+  rm -- "${staged}" "${id}/versions"
+  rmdir -- "${id}"
+  sync() {
+    [[ "$1" != "${FAIL_SYNC_MODE}" ]] || return 74
+    command sync "$@"
+  }
+  export -f sync
+  export FAIL_SYNC_MODE
+
+  for FAIL_SYNC_MODE in -d -f; do
+    run stage_dump 'new export'
+    assert_equal "${status}" 74
+    assert_equal "$(cat "${WORKDIR}/state")" empty
+    assert_file_not_exist "${WORKDIR}/dump-id"
+    run post_upgrade 8.4.11-2 8.4.13-1
+    assert_failure
+    assert_file_exist "${MYSQL_VOLUME}/original-data"
+  done
+
+  run probe_startup
+  assert_equal "${status}" 75
+  assert_output --partial 'pending upgrade file'
 }
 
 @test "missing dump blocks upgrade but an intentional empty dump does not" {

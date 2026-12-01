@@ -72,7 +72,58 @@ teardown() {
   assert_failure
   assert_output --partial 'mysql_native_password'
   assert_file_exist "${MYSQL_VOLUME}/fenced"
-  assert_equal "$(find "${MYSQL_VOLUME}" -name alldb.sql)" ''
+  assert_equal "$(find "${MYSQL_VOLUME}" -name alldb.sql ! -path '*/pending.*/alldb.sql')" ''
+}
+
+@test "killed export leaves the source startable and can be retried" {
+  local staging="${MYSQL_VOLUME}/.mysql-upgrade"
+  echo YES > "${MYSQL_VOLUME}/first-start"
+  echo 'original data' > "${MYSQL_VOLUME}/data"
+  mysql() {
+    case "$*" in
+      *persisted_globals_load*) echo 1 ;;
+      *'SET PERSIST'*) touch "${MYSQL_VOLUME}/fenced" ;;
+      *mysql_native_password*) echo 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  doguctl() {
+    case "$*" in
+      'config local_state -d empty') cat "${MYSQL_VOLUME}/state" 2>/dev/null || echo empty ;;
+      'config upgrade_dump_id -d none') cat "${MYSQL_VOLUME}/dump-id" 2>/dev/null || echo none ;;
+      'config local_state upgrading') echo upgrading > "${MYSQL_VOLUME}/state" ;;
+      'config upgrade_dump_id '*) echo "$3" > "${MYSQL_VOLUME}/dump-id" ;;
+      *) return 1 ;;
+    esac
+  }
+  interrupted_dump() {
+    if [[ ! -e "${MYSQL_VOLUME}/interrupted" ]]; then
+      echo 'partial export' > "$2"
+      touch "${MYSQL_VOLUME}/interrupted"
+      kill -KILL "${BASHPID}"
+    fi
+    echo 'completed export' > "$2"
+  }
+  export -f mysql doguctl interrupted_dump mountpoint
+  local hook='source "$STARTUP_DIR/pre-upgrade.sh"; dumpData() { interrupted_dump "$@"; }; run_preupgrade 8.4.11-2 8.4.13-1'
+
+  run bash -c "$hook"
+  assert_equal "${status}" 137
+  assert_file_exist "${MYSQL_VOLUME}/fenced"
+  assert_equal "$(cat "${MYSQL_VOLUME}/data")" 'original data'
+  assert_equal "$(cat "${MYSQL_VOLUME}/first-start")" YES
+  assert_file_not_exist "${MYSQL_VOLUME}/state"
+  assert_file_not_exist "${MYSQL_VOLUME}/dump-id"
+  assert_equal "$(find "${staging}" -name alldb.sql ! -path '*/pending.*/alldb.sql')" ''
+
+  run bash -c "$hook"
+  assert_success
+  local id
+  id="$(cat "${MYSQL_VOLUME}/dump-id")"
+  assert_equal "$(cat "${staging}/${id}/alldb.sql")" 'completed export'
+  assert_equal "$(cat "${staging}/${id}/versions")" '8.4.11-2 8.4.13-1'
+  assert_equal "$(cat "${MYSQL_VOLUME}/state")" upgrading
+  assert_equal "$(find "${staging}" -name 'pending.*')" ''
 }
 
 @test "failed exports reclaim partials on retry without deleting a completed dump" {
@@ -80,10 +131,11 @@ teardown() {
   source "${STARTUP_DIR}/pre-upgrade.sh"
 
   local staging="${MYSQL_VOLUME}/.mysql-upgrade"
-  mkdir -p "${staging}/oldcompleted" "${staging}/oldabandoned"
+  local abandoned="${staging}/pending.abc123DEF456"
+  mkdir -p "${staging}/oldcompleted" "${abandoned}"
   echo 'completed export' > "${staging}/oldcompleted/alldb.sql"
-  echo 'interrupted export' > "${staging}/oldabandoned/alldb.partial"
-  fenceSourceWrites() { :; }
+  echo 'interrupted export' > "${abandoned}/alldb.sql"
+  mysql() { [[ "$*" == *'SET GLOBAL super_read_only = ON' ]]; }
   dumpData() {
       echo 'partial export' > "$2"
       exit 123
@@ -92,8 +144,11 @@ teardown() {
   for _ in 1 2; do
     run run_preupgrade "5.7.37-1" "8.0.32-1"
     assert_equal "${status}" 123
-    assert_equal "$(find "${staging}" -type f -name 'alldb.*')" "${staging}/oldcompleted/alldb.sql"
+    assert_dir_not_exist "${abandoned}"
+    abandoned="$(find "${staging}" -mindepth 1 -maxdepth 1 -type d -name 'pending.*')"
+    assert_equal "$(cat "${abandoned}/alldb.sql")" 'partial export'
     assert_equal "$(cat "${staging}/oldcompleted/alldb.sql")" 'completed export'
+    [[ "${staging}/source-read-only.cnf" -ef "${MYSQL_VOLUME}/.my.cnf" ]]
   done
 }
 
