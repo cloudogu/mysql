@@ -21,9 +21,13 @@ setup() {
   doguctl() {
     case "$*" in
       'config local_state -d empty') cat "${WORKDIR}/state" ;;
-      'config local_state upgrading') echo upgrading > "${WORKDIR}/state" ;;
+      'config local_state upgrading')
+        [[ ! -f "${WORKDIR}/fail-cutover" ]] || return 41
+        echo upgrading > "${WORKDIR}/state" ;;
       'config upgrade_dump_id -d none') cat "${WORKDIR}/dump-id" 2>/dev/null || echo none ;;
-      'config upgrade_dump_id '*) echo "$3" > "${WORKDIR}/dump-id" ;;
+      'config upgrade_dump_id '*)
+        if [[ "$3" =~ ^[a-zA-Z0-9]{12}$ && -f "${WORKDIR}/fail-selection" ]]; then return 42; fi
+        echo "$3" > "${WORKDIR}/dump-id" ;;
       'config --rm upgrade_dump_id') rm -f "${WORKDIR}/dump-id" ;;
       'config --rm first_start_done') ;;
       'state upgrade done') [[ ! -f "${WORKDIR}/fail-status" ]] && touch "${WORKDIR}/done" ;;
@@ -141,6 +145,50 @@ post_upgrade() {
   echo empty > "${WORKDIR}/state"
   stage_dump 'new upgrade' 8.4.13-2
   assert_equal "$(cat "${staged}")" 'new upgrade'
+}
+
+@test "a failed replacement cannot restore or reselect the dump taken before writes resumed" {
+  local previous="${staged}"
+  touch "${WORKDIR}/no-space-for-another-dump"
+  SOURCE_READ_ONLY=0 run stage_dump 'rows 17,93'
+  assert_equal "${status}" 28
+  assert_file_exist "${previous}"
+
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+  # The replacement fenced the source before its dump failed. Read-only is not proof that the old dump is current.
+  rm "${WORKDIR}/no-space-for-another-dump"
+  stage_dump 'rows 17,93'
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_success
+  assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'rows 17,93'
+}
+
+@test "retry finishes publishing the exact fenced export after a registry error without another dump" {
+  local failure
+  for failure in fail-cutover fail-selection; do
+    # Abandon the previous selection, retaining another completed export for the same versions.
+    echo empty > "${WORKDIR}/state"
+    touch "${WORKDIR}/${failure}"
+    run stage_dump "new rows for ${failure}"
+    assert_failure
+    run post_upgrade 8.4.11-2 8.4.13-1
+    assert_failure
+    assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+    rm "${WORKDIR}/${failure}"
+    touch "${WORKDIR}/no-space-for-another-dump"
+    stage_dump 'must not be exported'
+    assert_equal "$(cat "${staged}")" "new rows for ${failure}"
+    assert_equal "$(cat "${WORKDIR}/state")" upgrading
+    rm "${WORKDIR}/no-space-for-another-dump"
+  done
+
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_success
+  assert_equal "$(cat "${MYSQL_VOLUME}/imported")" 'new rows for fail-selection'
 }
 
 @test "restore removes the 5.7 upgrade-owned option link" {
@@ -300,7 +348,6 @@ probe_startup() {
     run stage_dump 'new export'
     assert_equal "${status}" 74
     assert_equal "$(cat "${WORKDIR}/state")" empty
-    assert_file_not_exist "${WORKDIR}/dump-id"
     run post_upgrade 8.4.11-2 8.4.13-1
     assert_failure
     assert_file_exist "${MYSQL_VOLUME}/original-data"

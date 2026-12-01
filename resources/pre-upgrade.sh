@@ -49,24 +49,35 @@ function run_preupgrade() (
     fi
   done
 
-  local state dump_id attempt_dir read_only
+  local state selection dump_id attempt_dir read_only
   local versions="${FROM_VERSION} ${TO_VERSION}"
   state="$(doguctl config local_state -d empty)"
-  dump_id="$(doguctl config upgrade_dump_id -d none)"
+  selection="$(doguctl config upgrade_dump_id -d none)"
+  dump_id="${selection#pending.}"
   attempt_dir="${dump_dir}/${dump_id}"
-  if [[ "${state}" == upgrading && "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && -f "${attempt_dir}/alldb.sql" &&
+  if [[ ( "${state}" == upgrading || "${selection}" == pending.* ) && "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && -f "${attempt_dir}/alldb.sql" &&
         -f "${attempt_dir}/versions" && "$(<"${attempt_dir}/versions")" == "${versions}" ]]; then
     read_only="$(mysql -uroot -NBe 'SELECT @@GLOBAL.super_read_only')"
     if [[ "${read_only}" == 1 ]]; then
       # The previous hook may have stopped between the rename and its sync.
       sync -f "${attempt_dir}"
+      if [[ "${selection}" == pending.* ]]; then
+        publishExport "${dump_id}"
+      fi
       echo "Reusing completed MySQL export ${dump_id}"
       return 0
     fi
   fi
 
   attempt_dir="$(mktemp -d "${dump_dir}/pending.XXXXXXXXXXXX")"
+  trap 'rm -rf -- "${attempt_dir}"' EXIT
   dump_id="${attempt_dir##*.}"
+  if [[ -e "${dump_dir}/${dump_id}" || -L "${dump_dir}/${dump_id}" ]]; then
+    echo "ERROR: MySQL export ID ${dump_id} already exists" >&2
+    return 1
+  fi
+  # Invalidate the previous dump before re-fencing. Post-upgrade accepts only a bare ID.
+  doguctl config upgrade_dump_id "pending.${dump_id}"
   install -m 600 /dev/null "${attempt_dir}/alldb.sql"
   fenceSourceWrites "${FROM_VERSION}" "${data_volume}" "${attempt_dir}"
   # Users may have changed since the preflight; verify the frozen source before exporting.
@@ -75,14 +86,18 @@ function run_preupgrade() (
   printf '%s\n' "${versions}" > "${attempt_dir}/versions"
   sync -d "${attempt_dir}/alldb.sql" "${attempt_dir}/versions"
   mv -T -- "${attempt_dir}" "${dump_dir}/${dump_id}"
+  trap - EXIT
   sync -f "${dump_dir}"
 
-  doguctl config upgrade_dump_id "${dump_id}"
-  # Older source images wait on this flag alone. Do not set it during export.
-  doguctl config local_state upgrading
-
+  publishExport "${dump_id}"
   echo "Mysql pre-upgrade done"
 )
+
+publishExport() {
+  # Older source images wait on the flag alone. Keep the pending ID until that write succeeds.
+  doguctl config local_state upgrading
+  doguctl config upgrade_dump_id "$1"
+}
 
 fenceSourceWrites() {
   local source_version="$1" data_volume="$2" attempt_dir="$3"

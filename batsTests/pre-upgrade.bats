@@ -113,7 +113,6 @@ teardown() {
   assert_equal "$(cat "${MYSQL_VOLUME}/data")" 'original data'
   assert_equal "$(cat "${MYSQL_VOLUME}/first-start")" YES
   assert_file_not_exist "${MYSQL_VOLUME}/state"
-  assert_file_not_exist "${MYSQL_VOLUME}/dump-id"
   assert_equal "$(find "${staging}" -name alldb.sql ! -path '*/pending.*/alldb.sql')" ''
 
   run bash -c "$hook"
@@ -126,7 +125,7 @@ teardown() {
   assert_equal "$(find "${staging}" -name 'pending.*')" ''
 }
 
-@test "failed exports reclaim partials on retry without deleting a completed dump" {
+@test "a dump error immediately releases partials without deleting a completed dump or the 5.7 write guard" {
   # shellcheck source=../resources/pre-upgrade.sh
   source "${STARTUP_DIR}/pre-upgrade.sh"
 
@@ -145,8 +144,7 @@ teardown() {
     run run_preupgrade "5.7.37-1" "8.0.32-1"
     assert_equal "${status}" 123
     assert_dir_not_exist "${abandoned}"
-    abandoned="$(find "${staging}" -mindepth 1 -maxdepth 1 -type d -name 'pending.*')"
-    assert_equal "$(cat "${abandoned}/alldb.sql")" 'partial export'
+    assert_equal "$(find "${staging}" -mindepth 1 -maxdepth 1 -type d -name 'pending.*')" ''
     assert_equal "$(cat "${staging}/oldcompleted/alldb.sql")" 'completed export'
     [[ "${staging}/source-read-only.cnf" -ef "${MYSQL_VOLUME}/.my.cnf" ]]
   done
