@@ -227,6 +227,19 @@ post_upgrade() {
   assert_success
   assert_file_exist "${WORKDIR}/started"
   rm "${WORKDIR}/kill-dump"
+
+  # The released source cleared local_state. The pending reservation no longer selects the old dump.
+  echo empty > "${WORKDIR}/state"
+  mv "${MYSQL_VOLUME}/auto.cnf" "${WORKDIR}/original-identity"
+  cp "${WORKDIR}/original-identity" "${MYSQL_VOLUME}/auto.cnf"
+  run stage_dump 'wrong database'
+  assert_failure
+  run post_upgrade 8.4.11-2 8.4.13-1
+  assert_failure
+  assert_file_exist "${previous}"
+  assert_file_exist "${MYSQL_VOLUME}/original-data"
+
+  mv -f "${WORKDIR}/original-identity" "${MYSQL_VOLUME}/auto.cnf"
   stage_dump 'rows 17,93'
   run post_upgrade 8.4.11-2 8.4.13-1
   assert_success

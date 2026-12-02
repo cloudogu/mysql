@@ -135,6 +135,7 @@ teardown() {
   local staging="${MYSQL_VOLUME}/.mysql-upgrade"
   local abandoned="${staging}/pending.abc123DEF456"
   mkdir -p "${staging}/oldcompleted" "${abandoned}"
+  ln "${MYSQL_VOLUME}/auto.cnf" "${staging}/oldcompleted/source"
   echo 'completed export' > "${staging}/oldcompleted/alldb.sql"
   echo 'interrupted export' > "${abandoned}/alldb.sql"
   mysql() { [[ "$*" == *'SET GLOBAL super_read_only = ON' ]]; }

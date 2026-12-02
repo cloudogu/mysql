@@ -54,17 +54,21 @@ function run_preupgrade() (
     echo "ERROR: Unknown MySQL upgrade state ${state}" >&2
     return 1
   fi
-  if [[ "${state}" == upgrading && ! "${selection}" =~ ^[a-zA-Z0-9]{12}$ ]]; then
+  attempt_dir="${dump_dir}/${dump_id}"
+  if [[ "${state}" == upgrading && ( ! "${selection}" =~ ^[a-zA-Z0-9]{12}$ || ! -d "${attempt_dir}" ) ]]; then
     echo 'ERROR: No selected export for cutover; refusing to change upgrade state' >&2
     return 1
   fi
-  attempt_dir="${dump_dir}/${dump_id}"
-  if [[ "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && ( "${state}" == upgrading || -e "${attempt_dir}" || -L "${attempt_dir}" ) ]]; then
-    # Post-upgrade removes auto.cnf before initializing a different server on this volume.
-    if [[ -L "${attempt_dir}" || -L "${attempt_dir}/source" || ! "${attempt_dir}/source" -ef "${source_id}" ]]; then
-      echo 'ERROR: Cannot identify the original MySQL data directory; refusing to change upgrade state' >&2
+  # A pending replacement no longer selects the previous dump, but its source link still identifies the original server.
+  local completed
+  for completed in "${dump_dir}"/*; do
+    [[ "${completed##*/}" =~ ^[a-zA-Z0-9]{12}$ ]] || continue
+    if [[ -L "${completed}" || -L "${completed}/source" || ! "${completed}/source" -ef "${source_id}" ]]; then
+      echo "ERROR: Cannot identify the original MySQL data directory for ${completed}; refusing to change upgrade state" >&2
       return 1
     fi
+  done
+  if [[ "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && -d "${attempt_dir}" ]]; then
     if [[ ( "${state}" == upgrading || -f "${attempt_dir}/prepared" ) && -f "${attempt_dir}/alldb.sql" &&
           -f "${attempt_dir}/versions" && "$(<"${attempt_dir}/versions")" == "${versions}" ]]; then
       read_only="$(mysql -uroot -NBe 'SELECT @@GLOBAL.super_read_only')"
