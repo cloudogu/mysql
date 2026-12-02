@@ -59,15 +59,10 @@ function run_preupgrade() (
     echo 'ERROR: No selected export for cutover; refusing to change upgrade state' >&2
     return 1
   fi
-  # A pending replacement no longer selects the previous dump, but its source link still identifies the original server.
-  local completed
-  for completed in "${dump_dir}"/*; do
-    [[ "${completed##*/}" =~ ^[a-zA-Z0-9]{12}$ ]] || continue
-    if [[ -L "${completed}" || -L "${completed}/source" || ! "${completed}/source" -ef "${source_id}" ]]; then
-      echo "ERROR: Cannot identify the original MySQL data directory for ${completed}; refusing to change upgrade state" >&2
-      return 1
-    fi
-  done
+  if ! verifyExportSource "${dump_dir}" "${source_id}" "${dump_id}"; then
+    echo "ERROR: Cannot identify the original MySQL data directory for ${dump_dir}; refusing to change upgrade state" >&2
+    return 1
+  fi
   if [[ "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ && -d "${attempt_dir}" ]]; then
     if [[ ( "${state}" == upgrading || -f "${attempt_dir}/prepared" ) && -f "${attempt_dir}/alldb.sql" &&
           -f "${attempt_dir}/versions" && "$(<"${attempt_dir}/versions")" == "${versions}" ]]; then
@@ -92,6 +87,9 @@ function run_preupgrade() (
   fi
   doguctl config local_state "exporting:${FROM_VERSION}"
   install -d -m 700 "${dump_dir}"
+  # Keep the source identity even if the first export dies or its partial files are reclaimed.
+  if [[ ! -e "${dump_dir}/source" ]]; then ln -T "${source_id}" "${dump_dir}/source"; fi
+  sync -f "${dump_dir}"
   # With no other export running, reclaim files left by an interrupted attempt.
   local pending
   for pending in "${dump_dir}"/pending.*; do
@@ -124,6 +122,25 @@ function run_preupgrade() (
   publishExport "${dump_dir}/${dump_id}"
   echo "Mysql pre-upgrade done"
 )
+
+verifyExportSource() {
+  local staging="$1" source_id="$2" dump_id="$3" entry
+  [[ ! -L "${staging}" && ! -L "${staging}/source" ]] || return 1
+  if [[ ! -e "${staging}/source" ]]; then
+    # Only a fresh export can lack a source link: no attempt ID or artifacts may predate it.
+    [[ ! "${dump_id}" =~ ^[a-zA-Z0-9]{12}$ ]] || return 1
+    [[ ! -e "${staging}" ]] && return 0
+    entry=$(find "${staging}" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -d "${staging}" && -z "${entry}" ]]
+    return
+  fi
+  [[ "${staging}/source" -ef "${source_id}" ]] || return 1
+  for entry in "${staging}"/*; do
+    [[ "${entry##*/}" =~ ^[a-zA-Z0-9]{12}$ ]] || continue
+    [[ ! -L "${entry}" && ! -L "${entry}/source" && "${entry}/source" -ef "${source_id}" ]] || return 1
+  done
+  return 0
+}
 
 publishExport() {
   local dir="$1"

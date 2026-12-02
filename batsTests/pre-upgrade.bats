@@ -118,6 +118,25 @@ teardown() {
   assert_equal "$(cat "${MYSQL_VOLUME}/state")" 'exporting:8.4.11-2'
   assert_equal "$(find "${staging}" -name alldb.sql ! -path '*/pending.*/alldb.sql')" ''
 
+  # No completed dump identifies this server yet, and the released source clears local_state on restart.
+  local reservation
+  reservation="$(cat "${MYSQL_VOLUME}/dump-id")"
+  rm "${MYSQL_VOLUME}/state"
+  mv "${MYSQL_VOLUME}/auto.cnf" "${MYSQL_VOLUME}/original-identity"
+  cp "${MYSQL_VOLUME}/original-identity" "${MYSQL_VOLUME}/auto.cnf"
+  run bash -c "$hook"
+  assert_failure
+  assert_output --partial 'Cannot identify the original MySQL data directory'
+  assert_equal "$(cat "${MYSQL_VOLUME}/dump-id")" "${reservation}"
+  assert_equal "$(cat "${staging}/${reservation}/alldb.sql")" 'partial export'
+
+  mv -f "${MYSQL_VOLUME}/original-identity" "${MYSQL_VOLUME}/auto.cnf"
+  mv "${staging}/source" "${MYSQL_VOLUME}/saved-link"
+  run bash -c "$hook"
+  assert_failure
+  assert_equal "$(cat "${staging}/${reservation}/alldb.sql")" 'partial export'
+  mv "${MYSQL_VOLUME}/saved-link" "${staging}/source"
+
   run bash -c "$hook"
   assert_success
   local id
@@ -135,6 +154,7 @@ teardown() {
   local staging="${MYSQL_VOLUME}/.mysql-upgrade"
   local abandoned="${staging}/pending.abc123DEF456"
   mkdir -p "${staging}/oldcompleted" "${abandoned}"
+  ln "${MYSQL_VOLUME}/auto.cnf" "${staging}/source"
   ln "${MYSQL_VOLUME}/auto.cnf" "${staging}/oldcompleted/source"
   echo 'completed export' > "${staging}/oldcompleted/alldb.sql"
   echo 'interrupted export' > "${abandoned}/alldb.sql"

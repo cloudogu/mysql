@@ -20,11 +20,17 @@ source "${STARTUP_DIR}/util.sh"
 
 pendingUpgradeFile() {
   local staging="$1" id_pattern guard="${1}/source-read-only.cnf" options="${MYSQL_VOLUME}/.my.cnf"
-  if [[ -L "${staging}" || ( -e "${staging}" && ! -d "${staging}" ) ]]; then
+  [[ -e "${staging}" || -L "${staging}" ]] || return 0
+  if [[ "$2" == empty || -L "${staging}" || ! -d "${staging}" ]]; then
     printf '%s\n' "${staging}"
     return
   fi
-  [[ -d "${staging}" ]] || return 0
+  # A matching source version may encounter an empty directory before its identity link is installed.
+  # Without that link no staged file, including a partial dump, is safe to ignore.
+  if [[ -L "${staging}/source" || ! "${staging}/source" -ef "${MYSQL_VOLUME}/auto.cnf" ]]; then
+    find "${staging}" -mindepth 1 -print -quit
+    return
+  fi
 
   if [[ -e "${guard}" || -L "${guard}" ]]; then
     if [[ -L "${guard}" || ! -f "${guard}" || -L "${options}" || ( -e "${options}" && ! "${options}" -ef "${guard}" ) ]] ||
@@ -34,23 +40,20 @@ pendingUpgradeFile() {
     fi
   fi
 
-  # A replacement may leave earlier dumps on disk. Only recognize them on their original server
-  # and during an explicit export, never after cutover or when the upgrade state was cleared.
+  # A replacement may leave earlier dumps on disk. Only recognize them on their original server.
   local -a exports=()
   local dir
-  if [[ "$2" == exporting:* ]]; then
-    for dir in "${staging}"/*; do
-      if [[ "${dir##*/}" =~ ^[a-zA-Z0-9]{12}$ && ! -L "${dir}" && ! -L "${dir}/source" && "${dir}/source" -ef "${MYSQL_VOLUME}/auto.cnf" ]]; then
-        exports+=(-o \( -type d -path "${dir}" \) -o \( -type f \(
-          -path "${dir}/source" -o -path "${dir}/alldb.sql" -o -path "${dir}/versions" -o -path "${dir}/prepared" \) \))
-      fi
-    done
-  fi
+  for dir in "${staging}"/*; do
+    if [[ "${dir##*/}" =~ ^[a-zA-Z0-9]{12}$ && ! -L "${dir}" && ! -L "${dir}/source" && "${dir}/source" -ef "${MYSQL_VOLUME}/auto.cnf" ]]; then
+      exports+=(-o \( -type d -path "${dir}" \) -o \( -type f \(
+        -path "${dir}/source" -o -path "${dir}/alldb.sql" -o -path "${dir}/versions" -o -path "${dir}/prepared" \) \))
+    fi
+  done
   printf -v id_pattern '[a-zA-Z0-9]%.0s' {1..12}
   local work_pattern="${staging}/pending.${id_pattern}"
   LC_ALL=C find "${staging}" -mindepth 1 ! \( \
     \( -type d -path "${work_pattern}" \) -o \
-    \( -type f \( -path "${guard}" -o -path "${work_pattern}/alldb.sql" -o \
+    \( -type f \( -path "${staging}/source" -o -path "${guard}" -o -path "${work_pattern}/alldb.sql" -o \
     -path "${work_pattern}/versions" -o -path "${work_pattern}/source" -o -path "${work_pattern}/prepared" -o \
     -path "${work_pattern}/source-read-only.cnf" \) \) "${exports[@]}" \) -print -quit
 }

@@ -391,12 +391,14 @@ probe_startup() {
   assert_output --partial 'upgrade state=upgrading'
 }
 
-@test "only recognized unfinished export artifacts allow normal startup and cannot trigger restore" {
+@test "only the identified source may start with unfinished export artifacts" {
   echo empty > "${WORKDIR}/state"
   rm "${WORKDIR}/dump-id"
   local staging="${MYSQL_VOLUME}/.mysql-upgrade"
   local pending="${staging}/pending.abc123DEF456"
   mv "${staged%/*}" "${pending}"
+  rm "${pending}/versions" "${pending}/source"
+  printf 'partial SQL' > "${pending}/alldb.sql"
   touch "${MYSQL_VOLUME}/.mysql-upgrade.lock"
   printf '[mysqld]\nsuper_read_only=ON\n' > "${staging}/source-read-only.cnf"
   ln "${staging}/source-read-only.cnf" "${MYSQL_VOLUME}/.my.cnf"
@@ -406,7 +408,7 @@ probe_startup() {
   assert_file_exist "${MYSQL_VOLUME}/original-data"
 
   ln -s "${pending}/alldb.sql" "${pending}/source-read-only.cnf"
-  run probe_startup
+  PROBE_STATE=exporting:8.4.11-2 run probe_startup
   assert_equal "${status}" 75
   assert_output --partial 'pending upgrade file'
   assert_file_not_exist "${WORKDIR}/startup-initialized"
@@ -424,7 +426,18 @@ probe_startup() {
   assert_file_not_exist "${WORKDIR}/startup-initialized"
   rm "${WORKDIR}/selection-read-error" "${WORKDIR}/dump-id"
 
-  run probe_startup
+  # Config was rolled back, but the partial export is still on the data volume.
+  IMAGE_VERSION=8.4.13-1 run probe_startup
+  assert_equal "${status}" 75
+  assert_file_not_exist "${WORKDIR}/startup-initialized"
+
+  mv "${staging}/source" "${WORKDIR}/saved-link"
+  PROBE_STATE=exporting:8.4.11-2 run probe_startup
+  assert_equal "${status}" 75
+  assert_file_not_exist "${WORKDIR}/started"
+  mv "${WORKDIR}/saved-link" "${staging}/source"
+
+  PROBE_STATE=exporting:8.4.11-2 run probe_startup
   assert_success
   assert_file_exist "${WORKDIR}/started"
 }
@@ -436,7 +449,8 @@ probe_startup() {
   rm -- "${staged}" "${id}/versions" "${id}/source"
   rmdir -- "${id}"
   sync() {
-    [[ "$1" != "${FAIL_SYNC_MODE}" ]] || return 74
+    # Fail dump or publication sync, not the earlier sync of the source identity.
+    if [[ "$1" == "${FAIL_SYNC_MODE}" && "$2" != "${MYSQL_VOLUME}/.mysql-upgrade" ]]; then return 74; fi
     command sync "$@"
   }
   export -f sync
