@@ -31,6 +31,10 @@ function run_postupgrade() (
   local recovery_dir="${config_volume}/mysql-upgrade"
   local state dump_id
   state="$(doguctl config local_state -d empty)"
+  if [[ "${state}" == exporting:* ]]; then
+    echo 'ERROR: Export has not committed cutover; retry pre-upgrade on the source' >&2
+    return 1
+  fi
   dump_id="$(doguctl config upgrade_dump_id -d none)"
   if [[ "${dump_id}" == none && "${state}" != upgrading && ! -d "${staging_dir}" && ! -d "${recovery_dir}" ]]; then
     return 0

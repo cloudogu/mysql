@@ -22,6 +22,12 @@ include build/make/prerelease.mk
 include build/make/k8s-dogu.mk
 include build/make/trivyscan.mk
 
+ifeq ($(STAGE),development)
+# The shared target just retags the release image. Startup needs the version of the installed dev descriptor.
+docker-dev-tag:
+	@DOCKER_BUILDKIT=1 docker build --build-arg DOGU_TARGET_VERSION="$(DOGU_TARGET_VERSION)" -t "$(IMAGE_DEV_VERSION)" .
+endif
+
 .PHONY unit-test-shell:
 unit-test-shell: unit-test-shell-$(ENVIRONMENT)
 

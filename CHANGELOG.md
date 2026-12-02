@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- [#70] Allow the source Dogu to restart and retry an interrupted upgrade export without allowing startup during restore.
 - [#66] Keep the upgrade dump on persistent storage until MySQL restores it successfully.
 - [#66] Make the source database read-only before exporting so acknowledged writes are not lost at cutover.
 - [#68] Fix the image build by pinning MySQL 8.4.13.1 from the 8.4 LTS APT repository.

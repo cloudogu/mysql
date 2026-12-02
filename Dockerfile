@@ -43,6 +43,12 @@ RUN set -eux \
     && rm -rf /var/lib/apt/lists/* /tmp/* /root/*
 
 COPY resources /
+COPY dogu.json /mysql-dogu.json
+ARG DOGU_TARGET_VERSION
+RUN if [ -n "$DOGU_TARGET_VERSION" ]; then \
+      jq --arg version "$DOGU_TARGET_VERSION" '.Version = $version' /mysql-dogu.json > /tmp/mysql-dogu.json && \
+      mv /tmp/mysql-dogu.json /mysql-dogu.json; \
+    fi
 
 EXPOSE 3306
 
