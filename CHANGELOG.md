@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v8.4.13-2] - 2026-12-03
+### Fixed
+- [#70] Allow the source Dogu to restart and retry an interrupted upgrade export without allowing startup during restore.
+- [#66] Keep the upgrade dump on persistent storage until MySQL restores it successfully.
+- [#66] Make the source database read-only before exporting so acknowledged writes are not lost at cutover.
+- [#68] Fix the image build by pinning MySQL 8.4.13.1 from the 8.4 LTS APT repository.
+- [#68] Detect the container memory limit from the cgroup (v2 and v1); the detection always failed before, so `innodb_buffer_pool_size` was fixed to 512 MiB
+
+### Changed
+- [#68] `innodb_buffer_pool_size` is the largest power of two that is at most half of the memory limit (at least 128 MiB); `innodb_buffer_pool_instances` is set to 8
+
 ## [v8.4.13-1] - 2026-11-04
 ### Changed
 - [#62] Update MySQL to v8.4.13

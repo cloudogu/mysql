@@ -2,10 +2,10 @@ FROM registry.cloudogu.com/official/base-debian:13.7-4
 
 LABEL MAINTAINER="hello@cloudogu.com" \
         NAME="official/mysql" \
-        VERSION="8.4.13-1"
+        VERSION="8.4.13-2"
 
 ENV PATH="${PATH}:/var/lib/mysql/bin" \
-    MYSQL_VERSION="8.4.13" \
+    MYSQL_VERSION="8.4.13.1" \
     MYSQL_VOLUME=/var/lib/mysql \
     MYSQL_MY_CONF_DIR=/etc/my.cnf.d \
     MYSQL_DOGU_CONF_DIR=/etc/my.cnf.dogu.d \
@@ -43,6 +43,12 @@ RUN set -eux \
     && rm -rf /var/lib/apt/lists/* /tmp/* /root/*
 
 COPY resources /
+COPY dogu.json /mysql-dogu.json
+ARG DOGU_TARGET_VERSION
+RUN if [ -n "$DOGU_TARGET_VERSION" ]; then \
+      jq --arg version "$DOGU_TARGET_VERSION" '.Version = $version' /mysql-dogu.json > /tmp/mysql-dogu.json && \
+      mv /tmp/mysql-dogu.json /mysql-dogu.json; \
+    fi
 
 EXPOSE 3306
 

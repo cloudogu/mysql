@@ -15,49 +15,33 @@ function renderConfigFile() {
   doguctl template "${STARTUP_DIR}/default-config.cnf.tpl" "${DATABASE_CONFIG_DIR}/default-config.cnf"
 }
 
+# cgroup v2 mount, the process's own cgroup and the cgroup v1 limit file (fallback); can be overridden in tests
+CGROUP_V2_ROOT="${CGROUP_V2_ROOT:-/sys/fs/cgroup}"
+PROC_SELF_CGROUP_FILE="${PROC_SELF_CGROUP_FILE:-/proc/self/cgroup}"
+CGROUP_V1_MEMORY_LIMIT_FILE="${CGROUP_V1_MEMORY_LIMIT_FILE:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"
+
 function calculateInnoDbBufferPoolSize() {
   defaultInnoDbBufferPool512M="512M"
-  memoryLimitFromEtcd=$(doguctl config "container_config/memory_limit" -d "empty")
-  if [[ "${memoryLimitFromEtcd}" == "empty" ]]; then
-      echo "${defaultInnoDbBufferPool512M}"
-      return
-  fi
+  # own cgroup v2 path: "/" with a private cgroup namespace (default),
+  # e.g. "/system.slice/docker-<id>.scope" with --cgroupns=host
+  cgroupV2Path=$(sed -n 's/^0:://p' "${PROC_SELF_CGROUP_FILE}" 2>/dev/null || true)
+  memoryLimitInBytes=$(cat "${CGROUP_V2_ROOT}${cgroupV2Path%/}/memory.max" 2>/dev/null || cat "${CGROUP_V1_MEMORY_LIMIT_FILE}" 2>/dev/null || true)
 
-  local memoryLimitExitCode=0
-  memoryLimitInBytes=$(cat < "${CONTAINER_MEMORY_LIMIT_FILE}" | tr -d '\n') || memoryLimitExitCode=$?
-  if [[ memoryLimitExitCode -ne 0 ]]; then
-    logError "Error while receiving container memory limit: Exit code: ${memoryLimitExitCode}. Falling back to ${defaultInnoDbBufferPool512M} MB."
-
+  # no limit: no cgroup file, "max" (cgroup v2) or LONG_MAX rounded down to the page size, ~2^63 (cgroup v1);
+  # 2^62 (4 EiB) lies below that, above any real RAM size, and keeps the loop below free of 64-bit overflow
+  if ! [[ ${memoryLimitInBytes} =~ ^[0-9]+$ ]] || [[ ${memoryLimitInBytes} -ge 4611686018427387904 ]]; then
     echo "${defaultInnoDbBufferPool512M}"
     return
   fi
 
-  if ! [[ ${memoryLimitInBytes} =~ ^[0-9]+$ ]] ; then
-    logError "Memory limit file does not contain a number (found: ${memoryLimitInBytes}). Falling back to ${defaultInnoDbBufferPool512M} MB."
+  # largest power of two that is at most half of the limit (at least 128 MiB);
+  # powers of two are whole multiples of MySQL's chunk size, so MySQL does not round them up
+  bufferPoolSize=$((128 * 1048576))
+  while [[ $((bufferPoolSize * 4)) -le ${memoryLimitInBytes} ]]; do
+    bufferPoolSize=$((bufferPoolSize * 2))
+  done
 
-    echo "${defaultInnoDbBufferPool512M}"
-    return
-  fi
-
-  if [[ ${memoryLimitInBytes} -lt 536870912 ]]; then
-    echo "${defaultInnoDbBufferPool512M}"
-    return
-  fi
-
-  if [[ ${memoryLimitInBytes} -gt 549755813888 ]]; then
-    logError "Detected a memory limit of > 512 GB! Was 'memory_limit' set without re-creating the container?"
-  fi
-
-  innoDbBufferPool80percent=$(echo "${memoryLimitInBytes} * 80 / 100" | bc) || memoryLimitExitCode=$?
-  if [[ memoryLimitExitCode -ne 0 ]]; then
-    logError "Error while calculating memory limit: Exit code: ${memoryLimitExitCode}. Falling back to ${defaultInnoDbBufferPool512M} MB."
-
-    echo "${defaultInnoDbBufferPool512M}"
-    return
-  fi
-
-  echo "${innoDbBufferPool80percent}"
-  return
+  echo "${bufferPoolSize}"
 }
 
 function applySecurityConfiguration() {
@@ -120,22 +104,23 @@ function startMysql() {
   echo "Starting mysql..."
   setDoguLogLevel
   doguctl state "ready"
-  if [[ "$(doguctl config "local_state" -d "empty")" != "empty" ]]; then
-    doguctl config --rm "local_state"
-  fi
   runuser -u mysql -- mysqld  --datadir="${MYSQL_VOLUME}" --log_error_verbosity=${DOGU_LOGLEVEL}
 }
 
 function startMysqlInBackground() {
+  local socket="${1}"
   echo "Starting mysql in background..."
-  echo "${MYSQL_VOLUME}"
-  runuser -u mysql -- mysqld  --datadir="${MYSQL_VOLUME}" &
+  runuser -u mysql -- mysqld --datadir="${MYSQL_VOLUME}" --socket="${socket}" --skip-networking --mysqlx=OFF &
+  local pid=$!
 
-  while [[ "$(mysql -e "show databases;" &> /dev/null; echo $?)" == "1" ]]; do
+  while ! mysql --protocol=socket --socket="${socket}" -e "show databases;" &> /dev/null; do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: MySQL restore server stopped before it was ready" >&2
+      return 1
+    fi
     echo "Waiting for mysql to start..."
     sleep 3
   done
-  sleep 20
 }
 
 function removeSocketIfExists(){
